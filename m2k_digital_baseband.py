@@ -295,6 +295,10 @@ def gap_samples_from_us(gap_us: float, sample_rate_hz: int) -> int:
     return round((gap_us * 1e-6) * sample_rate_hz)
 
 
+def invert_digital_waveform(pattern: Sequence[int]) -> List[int]:
+    return [0 if sample else 1 for sample in pattern]
+
+
 def manchester_gate_levels(bits: Sequence[int]) -> List[int]:
     gate_levels: List[int] = []
     for bit in bits:
@@ -340,6 +344,9 @@ def generate_tag_response(
         initial_phase_samples=timing.samples_per_subcarrier_cycle // 4,
     )
     waveform = [1 if gate and carrier else 0 for gate, carrier in zip(gate_pattern, subcarrier_pattern)]
+    # CTL_LOADMOD is active-low on this setup, so invert the modulation region
+    # while keeping the trailing inter-frame gap at the idle-low level.
+    waveform = invert_digital_waveform(waveform)
     waveform.extend([0] * gap_samples_from_us(gap_us, timing.sample_rate_hz))
     return waveform
 
@@ -581,6 +588,7 @@ def print_mode_summary(
         print("  Bit order      : LSB first")
         print("  Modulation     : OOK")
         print("  Encoding       : Manchester")
+        print("  DIO0 polarity  : burst region inverted; gap remains idle-low")
     print(f"  Payload bits   : {bit_count}")
     print(f"  Pattern samples: {sample_count}")
     print(f"  Output channel : DIO{DIO_CHANNEL}")
@@ -810,7 +818,7 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument(
         "--gap-us",
         type=float,
-        help="Idle low time appended after each tag-response frame, in microseconds.",
+        help="Gap time appended after each tag-response frame, in microseconds.",
     )
     return parser.parse_args(argv)
 
