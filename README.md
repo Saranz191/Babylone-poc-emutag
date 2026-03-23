@@ -35,8 +35,38 @@ Or use the launcher:
 .\run_m2k_digital_baseband.cmd --dry-run
 ```
 
+Run the waveform tests:
+
+```powershell
+.\run_tests.cmd
+```
+
+Or call `unittest` directly:
+
+```powershell
+py -3.11 -m unittest tests.test_tag_response -v
+```
+
 ## Notes
 
 - `--dry-run` validates configuration and payload generation without opening the ADALM2000.
 - The script supports both an interactive menu and direct CLI arguments.
 - This repository currently focuses on the `m2k_digital_baseband.py` workflow.
+
+## Tag response example
+
+To generate an ISO14443A-style load-modulation waveform for an ATQA response on `DIO0`:
+
+```powershell
+py -3.11 .\m2k_digital_baseband.py --mode MODE_ISO14443A --profile tag_response --tag-bytes "04 00" --data-rate 106000 --dry-run
+```
+
+Programmatic use is also supported:
+
+```python
+from m2k_digital_baseband import generate_tag_response
+
+waveform = generate_tag_response(data_bytes=b"\x04\x00", data_rate_hz=106_000)
+```
+
+`generate_tag_response(...)` sends bytes LSB-first, Manchester-encodes them, and gates a continuous subcarrier that is aligned to the 13.56 MHz carrier sample grid.

@@ -26,6 +26,7 @@ ANALOG_OUT_CHANNEL = 0
 DEFAULT_ANALOG_OUT_VOLTAGE_V = 1.5
 POWER_SUPPLY_POSITIVE_CHANNEL = 0
 DEFAULT_POWER_SUPPLY_POSITIVE_VOLTAGE_V = 3.3
+DEFAULT_TAG_RESPONSE_HEX = "04 00"
 _DLL_HANDLES = []
 
 
@@ -70,17 +71,10 @@ CONFIGURED_DLL_PATHS = configure_libm2k_dll_search_path()
 try:
     import libm2k
 except ImportError as exc:  # pragma: no cover - depends on local hardware setup
-    print("libm2k is not available or its native DLL dependencies are missing.")
-    print(f"Current Python: {sys.version.split()[0]} ({sys.executable})")
-    print("Recommended Python on this machine: 3.11")
-    print("Try running this script with: py -3.11 m2k_digital_baseband.py")
-    print("Install the libm2k Python wheel for your interpreter and make sure a matching")
-    print("Windows runtime folder is available, or set LIBM2K_DLL_DIR to that folder.")
-    if CONFIGURED_DLL_PATHS:
-        print("Configured DLL search paths:")
-        for dll_path in CONFIGURED_DLL_PATHS:
-            print(f"  - {dll_path}")
-    raise SystemExit(1) from exc
+    libm2k = None
+    LIBM2K_IMPORT_ERROR = exc
+else:
+    LIBM2K_IMPORT_ERROR = None
 
 
 @dataclass(frozen=True)
@@ -100,6 +94,26 @@ class ModeConfig:
         return self.bit_duration_s * 1e6
 
 
+@dataclass(frozen=True)
+class TagResponseTiming:
+    requested_data_rate_hz: int
+    effective_data_rate_hz: float
+    subcarrier_divisor: int
+    subcarrier_freq_hz: float
+    sample_rate_hz: int
+    samples_per_bit: int
+    samples_per_half_bit: int
+    samples_per_subcarrier_cycle: int
+
+    @property
+    def bit_time_s(self) -> float:
+        return self.samples_per_bit / self.sample_rate_hz
+
+    @property
+    def bit_time_us(self) -> float:
+        return self.bit_time_s * 1e6
+
+
 @dataclass
 class GeneratorSettings:
     mode_name: str = "MODE_ISO14443A"
@@ -110,6 +124,9 @@ class GeneratorSettings:
     custom_bitstring: str = "1010"
     analog_out_voltage_v: float = DEFAULT_ANALOG_OUT_VOLTAGE_V
     power_supply_positive_voltage_v: float = DEFAULT_POWER_SUPPLY_POSITIVE_VOLTAGE_V
+    tag_response_hex: str = DEFAULT_TAG_RESPONSE_HEX
+    data_rate_hz: int = 106_000
+    gap_us: float = 0.0
 
 
 MODE_ISO14443A = "MODE_ISO14443A"
@@ -158,8 +175,37 @@ MODE_CONFIGS: Dict[str, ModeConfig] = {
 }
 
 
-SIGNAL_PROFILES = ("raw", "iso14443a_tag")
+SIGNAL_PROFILES = ("raw", "iso14443a_tag", "tag_response")
 PAYLOAD_TYPES = ("alternating", "test", "random", "custom")
+TAG_RESPONSE_SUBCARRIER_DIVISORS: Dict[int, int] = {
+    106_000: 128,
+    212_000: 64,
+    424_000: 32,
+    848_000: 16,
+    1_700_000: 8,
+    3_390_000: 4,
+    6_780_000: 2,
+}
+
+
+def ensure_libm2k_available() -> None:
+    if libm2k is not None:
+        return
+
+    details = [
+        "libm2k is not available or its native DLL dependencies are missing.",
+        f"Current Python: {sys.version.split()[0]} ({sys.executable})",
+        "Recommended Python on this machine: 3.11",
+        "Try running this script with: py -3.11 m2k_digital_baseband.py",
+        "Install the libm2k Python wheel for your interpreter and make sure a matching",
+        "Windows runtime folder is available, or set LIBM2K_DLL_DIR to that folder.",
+    ]
+    if CONFIGURED_DLL_PATHS:
+        details.append("Configured DLL search paths:")
+        details.extend(f"  - {dll_path}" for dll_path in CONFIGURED_DLL_PATHS)
+    if LIBM2K_IMPORT_ERROR is not None:
+        details.append(f"Original import error: {LIBM2K_IMPORT_ERROR}")
+    raise RuntimeError("\n".join(details))
 
 
 def bits_from_bytes(data: Iterable[int]) -> List[int]:
@@ -168,6 +214,134 @@ def bits_from_bytes(data: Iterable[int]) -> List[int]:
         for shift in range(7, -1, -1):
             bits.append((byte >> shift) & 0x1)
     return bits
+
+
+def bits_from_bytes_lsb_first(data: Iterable[int]) -> List[int]:
+    bits: List[int] = []
+    for byte in data:
+        for shift in range(8):
+            bits.append((byte >> shift) & 0x1)
+    return bits
+
+
+def normalize_hex_bytes(raw_hex: str) -> str:
+    cleaned = raw_hex.replace(",", " ").replace("_", " ").strip()
+    if not cleaned:
+        raise ValueError("Hex byte string must not be empty.")
+    return " ".join(cleaned.split())
+
+
+def parse_hex_bytes(raw_hex: str) -> bytes:
+    normalized = normalize_hex_bytes(raw_hex)
+    tokens = normalized.split()
+
+    if len(tokens) == 1:
+        compact = tokens[0]
+        if compact.lower().startswith("0x"):
+            compact = compact[2:]
+        if len(compact) % 2 != 0:
+            raise ValueError("Compact hex byte strings must contain an even number of hex digits.")
+        tokens = [compact[index:index + 2] for index in range(0, len(compact), 2)]
+
+    values: List[int] = []
+    for token in tokens:
+        token = token.strip()
+        if token.lower().startswith("0x"):
+            token = token[2:]
+        if len(token) != 2:
+            raise ValueError(f"Each byte must use exactly two hex digits: {token!r}")
+        try:
+            values.append(int(token, 16))
+        except ValueError as exc:
+            raise ValueError(f"Invalid hex byte: {token!r}") from exc
+    return bytes(values)
+
+
+def atqa_bytes() -> bytes:
+    return bytes([0x04, 0x00])
+
+
+def resolve_tag_response_timing(data_rate_hz: int) -> TagResponseTiming:
+    if data_rate_hz not in TAG_RESPONSE_SUBCARRIER_DIVISORS:
+        supported_rates = ", ".join(str(rate) for rate in TAG_RESPONSE_SUBCARRIER_DIVISORS)
+        raise ValueError(f"Unsupported data rate {data_rate_hz}. Supported rates: {supported_rates}")
+
+    subcarrier_divisor = TAG_RESPONSE_SUBCARRIER_DIVISORS[data_rate_hz]
+    if subcarrier_divisor % 2 != 0:
+        raise ValueError("Subcarrier divisor must produce an integer number of half-bit samples.")
+
+    sample_rate_hz = CARRIER_FREQUENCY_HZ
+    samples_per_bit = subcarrier_divisor
+    samples_per_half_bit = samples_per_bit // 2
+    samples_per_subcarrier_cycle = subcarrier_divisor
+    subcarrier_freq_hz = sample_rate_hz / samples_per_subcarrier_cycle
+    effective_data_rate_hz = sample_rate_hz / samples_per_bit
+
+    return TagResponseTiming(
+        requested_data_rate_hz=data_rate_hz,
+        effective_data_rate_hz=effective_data_rate_hz,
+        subcarrier_divisor=subcarrier_divisor,
+        subcarrier_freq_hz=subcarrier_freq_hz,
+        sample_rate_hz=sample_rate_hz,
+        samples_per_bit=samples_per_bit,
+        samples_per_half_bit=samples_per_half_bit,
+        samples_per_subcarrier_cycle=samples_per_subcarrier_cycle,
+    )
+
+
+def gap_samples_from_us(gap_us: float, sample_rate_hz: int) -> int:
+    if gap_us < 0:
+        raise ValueError("gap_us must be >= 0.")
+    return round((gap_us * 1e-6) * sample_rate_hz)
+
+
+def manchester_gate_levels(bits: Sequence[int]) -> List[int]:
+    gate_levels: List[int] = []
+    for bit in bits:
+        if bit not in (0, 1):
+            raise ValueError(f"Manchester input bits must be 0 or 1, got {bit!r}")
+        gate_levels.extend((1, 0) if bit else (0, 1))
+    return gate_levels
+
+
+def generate_square_subcarrier(
+    sample_count: int,
+    samples_per_cycle: int,
+    initial_phase_samples: int = 0,
+) -> List[int]:
+    if sample_count <= 0:
+        return []
+    if samples_per_cycle < 2:
+        raise ValueError("Subcarrier cycle requires at least 2 samples.")
+    if samples_per_cycle % 2 != 0:
+        raise ValueError("Subcarrier cycle must have an even number of samples for a 50% duty cycle.")
+
+    half_cycle_samples = samples_per_cycle // 2
+    return [
+        1 if ((sample_index + initial_phase_samples) % samples_per_cycle) < half_cycle_samples else 0
+        for sample_index in range(sample_count)
+    ]
+
+
+def generate_tag_response(
+    data_bytes: Iterable[int],
+    data_rate_hz: int,
+    gap_us: float = 0.0,
+) -> List[int]:
+    timing = resolve_tag_response_timing(data_rate_hz)
+    payload_bits = bits_from_bytes_lsb_first(data_bytes)
+    gate_levels = manchester_gate_levels(payload_bits)
+    gate_pattern = oversample_bits(gate_levels, timing.samples_per_half_bit)
+    # A quarter-cycle offset keeps energy inside each gated half-bit even when one
+    # data bit spans a single subcarrier cycle on the carrier-aligned sample grid.
+    subcarrier_pattern = generate_square_subcarrier(
+        len(gate_pattern),
+        timing.samples_per_subcarrier_cycle,
+        initial_phase_samples=timing.samples_per_subcarrier_cycle // 4,
+    )
+    waveform = [1 if gate and carrier else 0 for gate, carrier in zip(gate_pattern, subcarrier_pattern)]
+    waveform.extend([0] * gap_samples_from_us(gap_us, timing.sample_rate_hz))
+    return waveform
 
 
 def alternating_bits(bit_count: int) -> List[int]:
@@ -269,6 +443,10 @@ def generate_iso14443a_tag_pattern(
     return pattern
 
 
+def tag_response_payload_bytes(settings: GeneratorSettings) -> bytes:
+    return parse_hex_bytes(settings.tag_response_hex)
+
+
 def build_output_pattern(
     settings: GeneratorSettings,
     config: ModeConfig,
@@ -278,6 +456,12 @@ def build_output_pattern(
         return oversample_bits(payload_bits, config.samples_per_symbol)
     if settings.signal_profile == "iso14443a_tag":
         return generate_iso14443a_tag_pattern(payload_bits, config)
+    if settings.signal_profile == "tag_response":
+        return generate_tag_response(
+            data_bytes=tag_response_payload_bytes(settings),
+            data_rate_hz=settings.data_rate_hz,
+            gap_us=settings.gap_us,
+        )
     raise ValueError(f"Unsupported signal profile: {settings.signal_profile}")
 
 
@@ -339,6 +523,7 @@ def configure_positive_power_supply(ctx, settings: GeneratorSettings):
 
 
 def open_m2k_context():
+    ensure_libm2k_available()
     ctx = libm2k.m2kOpen()
     if ctx is None:
         raise RuntimeError("No ADALM2000 device available or connected.")
@@ -347,6 +532,12 @@ def open_m2k_context():
 
 def mode_choices() -> List[Tuple[str, ModeConfig]]:
     return list(MODE_CONFIGS.items())
+
+
+def payload_bit_count_for_settings(settings: GeneratorSettings, payload_bits: Sequence[int]) -> int:
+    if settings.signal_profile == "tag_response":
+        return len(tag_response_payload_bytes(settings)) * 8
+    return len(payload_bits)
 
 
 def print_mode_summary(
@@ -359,15 +550,35 @@ def print_mode_summary(
     print("Selected mode configuration")
     print(f"  Mode           : {config.display_name} ({config.name})")
     print(f"  Signal profile : {settings.signal_profile}")
-    print(f"  Payload type   : {settings.payload_type}")
-    if settings.payload_type == "custom":
+    if settings.signal_profile == "tag_response":
+        print("  Payload type   : tag bytes")
+    else:
+        print(f"  Payload type   : {settings.payload_type}")
+    if settings.payload_type == "custom" and settings.signal_profile != "tag_response":
         print(f"  Custom bits    : {normalize_bitstring(settings.custom_bitstring)}")
-    print(f"  Symbol rate    : {config.symbol_rate_hz:.3f} bps")
-    print(f"  Sample rate    : {config.sample_rate_hz:,} samples/s")
-    print(f"  Samples / bit  : {config.samples_per_symbol}")
-    print(f"  Bit duration   : {config.bit_duration_us:.3f} us")
+    if settings.signal_profile != "tag_response":
+        print(f"  Symbol rate    : {config.symbol_rate_hz:.3f} bps")
+        print(f"  Sample rate    : {config.sample_rate_hz:,} samples/s")
+        print(f"  Samples / bit  : {config.samples_per_symbol}")
+        print(f"  Bit duration   : {config.bit_duration_us:.3f} us")
     if settings.signal_profile == "iso14443a_tag":
         print(f"  Subcarrier     : {CARRIER_FREQUENCY_HZ / 16:.1f} Hz")
+        print("  Modulation     : OOK")
+        print("  Encoding       : Manchester")
+    if settings.signal_profile == "tag_response":
+        timing = resolve_tag_response_timing(settings.data_rate_hz)
+        payload_hex = " ".join(f"{byte:02X}" for byte in tag_response_payload_bytes(settings))
+        gap_samples = gap_samples_from_us(settings.gap_us, timing.sample_rate_hz)
+        print(f"  Requested rate : {timing.requested_data_rate_hz:,} bps")
+        print(f"  Effective rate : {timing.effective_data_rate_hz:,.1f} bps")
+        print(f"  Sample rate    : {timing.sample_rate_hz:,} samples/s")
+        print(f"  Samples / bit  : {timing.samples_per_bit}")
+        print(f"  Half-bit samp. : {timing.samples_per_half_bit}")
+        print(f"  Bit duration   : {timing.bit_time_us:.3f} us")
+        print(f"  Subcarrier     : {timing.subcarrier_freq_hz:,.1f} Hz (fc/{timing.subcarrier_divisor})")
+        print(f"  Gap time       : {settings.gap_us:.3f} us ({gap_samples} samples)")
+        print(f"  Tag bytes      : {payload_hex}")
+        print("  Bit order      : LSB first")
         print("  Modulation     : OOK")
         print("  Encoding       : Manchester")
     print(f"  Payload bits   : {bit_count}")
@@ -512,6 +723,12 @@ def settings_from_args(args: argparse.Namespace) -> GeneratorSettings:
         settings.analog_out_voltage_v = args.w1_voltage
     if args.vplus is not None:
         settings.power_supply_positive_voltage_v = args.vplus
+    if args.tag_bytes is not None:
+        settings.tag_response_hex = normalize_hex_bytes(args.tag_bytes)
+    if args.data_rate is not None:
+        settings.data_rate_hz = args.data_rate
+    if args.gap_us is not None:
+        settings.gap_us = args.gap_us
 
     if settings.payload_type == "test":
         settings.bit_count = len(test_frame_bits(settings.mode_name))
@@ -579,12 +796,34 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         action="store_true",
         help="Validate configuration and payload generation without opening ADALM2000.",
     )
+    parser.add_argument(
+        "--tag-bytes",
+        type=str,
+        help="Hex bytes for tag_response profile, for example '04 00' for ATQA.",
+    )
+    parser.add_argument(
+        "--data-rate",
+        type=int,
+        choices=tuple(TAG_RESPONSE_SUBCARRIER_DIVISORS.keys()),
+        help="Tag-response data rate in bits per second.",
+    )
+    parser.add_argument(
+        "--gap-us",
+        type=float,
+        help="Idle low time appended after each tag-response frame, in microseconds.",
+    )
     return parser.parse_args(argv)
 
 
 def validate_settings(settings: GeneratorSettings) -> None:
     if settings.signal_profile == "iso14443a_tag" and settings.mode_name != MODE_ISO14443A:
         raise ValueError("iso14443a_tag profile can only be used with MODE_ISO14443A.")
+    if settings.signal_profile == "tag_response" and settings.mode_name != MODE_ISO14443A:
+        raise ValueError("tag_response profile can only be used with MODE_ISO14443A.")
+    if settings.signal_profile == "tag_response":
+        parse_hex_bytes(settings.tag_response_hex)
+        resolve_tag_response_timing(settings.data_rate_hz)
+        gap_samples_from_us(settings.gap_us, CARRIER_FREQUENCY_HZ)
 
 
 def execute_generator(settings: GeneratorSettings, dry_run: bool = False) -> int:
@@ -605,8 +844,9 @@ def execute_generator(settings: GeneratorSettings, dry_run: bool = False) -> int
 
         raw_pattern = build_output_pattern(settings, config, payload_bits)
         constrained_pattern = enforce_pattern_constraints(raw_pattern)
+        payload_bit_count = payload_bit_count_for_settings(settings, payload_bits)
 
-        print_mode_summary(settings, config, len(payload_bits), len(constrained_pattern))
+        print_mode_summary(settings, config, payload_bit_count, len(constrained_pattern))
 
         if dry_run:
             print("")
@@ -695,10 +935,13 @@ def show_current_configuration(settings: GeneratorSettings) -> None:
         seed=settings.seed,
         custom_bitstring_value=settings.custom_bitstring,
     )
-    pattern = enforce_pattern_constraints(
-        oversample_bits(payload_bits, config.samples_per_symbol)
+    pattern = enforce_pattern_constraints(build_output_pattern(settings, config, payload_bits))
+    print_mode_summary(
+        settings,
+        config,
+        payload_bit_count_for_settings(settings, payload_bits),
+        len(pattern),
     )
-    print_mode_summary(settings, config, len(payload_bits), len(pattern))
 
 
 def update_payload_length(settings: GeneratorSettings) -> None:
