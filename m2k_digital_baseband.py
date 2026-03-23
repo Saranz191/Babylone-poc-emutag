@@ -178,6 +178,15 @@ MODE_CONFIGS: Dict[str, ModeConfig] = {
 SIGNAL_PROFILES = ("raw", "iso14443a_tag", "tag_response")
 PAYLOAD_TYPES = ("alternating", "test", "random", "custom")
 TAG_RESPONSE_SUBCARRIER_DIVISORS: Dict[int, int] = {
+    106_000: 16,
+    212_000: 64,
+    424_000: 32,
+    848_000: 16,
+    1_700_000: 8,
+    3_390_000: 4,
+    6_780_000: 2,
+}
+TAG_RESPONSE_BIT_DIVISORS: Dict[int, int] = {
     106_000: 128,
     212_000: 64,
     424_000: 32,
@@ -266,12 +275,15 @@ def resolve_tag_response_timing(data_rate_hz: int) -> TagResponseTiming:
         supported_rates = ", ".join(str(rate) for rate in TAG_RESPONSE_SUBCARRIER_DIVISORS)
         raise ValueError(f"Unsupported data rate {data_rate_hz}. Supported rates: {supported_rates}")
 
+    bit_divisor = TAG_RESPONSE_BIT_DIVISORS[data_rate_hz]
     subcarrier_divisor = TAG_RESPONSE_SUBCARRIER_DIVISORS[data_rate_hz]
+    if bit_divisor % 2 != 0:
+        raise ValueError("Bit divisor must produce an integer number of half-bit samples.")
     if subcarrier_divisor % 2 != 0:
         raise ValueError("Subcarrier divisor must produce an integer number of half-bit samples.")
 
     sample_rate_hz = CARRIER_FREQUENCY_HZ
-    samples_per_bit = subcarrier_divisor
+    samples_per_bit = bit_divisor
     samples_per_half_bit = samples_per_bit // 2
     samples_per_subcarrier_cycle = subcarrier_divisor
     subcarrier_freq_hz = sample_rate_hz / samples_per_subcarrier_cycle
@@ -295,8 +307,8 @@ def gap_samples_from_us(gap_us: float, sample_rate_hz: int) -> int:
     return round((gap_us * 1e-6) * sample_rate_hz)
 
 
-def invert_digital_waveform(pattern: Sequence[int]) -> List[int]:
-    return [0 if sample else 1 for sample in pattern]
+def invert_gate_levels(gate_levels: Sequence[int]) -> List[int]:
+    return [0 if sample else 1 for sample in gate_levels]
 
 
 def manchester_gate_levels(bits: Sequence[int]) -> List[int]:
@@ -334,19 +346,12 @@ def generate_tag_response(
 ) -> List[int]:
     timing = resolve_tag_response_timing(data_rate_hz)
     payload_bits = bits_from_bytes_lsb_first(data_bytes)
-    gate_levels = manchester_gate_levels(payload_bits)
+    gate_levels = invert_gate_levels(manchester_gate_levels(payload_bits))
     gate_pattern = oversample_bits(gate_levels, timing.samples_per_half_bit)
-    # A quarter-cycle offset keeps energy inside each gated half-bit even when one
-    # data bit spans a single subcarrier cycle on the carrier-aligned sample grid.
-    subcarrier_pattern = generate_square_subcarrier(
-        len(gate_pattern),
-        timing.samples_per_subcarrier_cycle,
-        initial_phase_samples=timing.samples_per_subcarrier_cycle // 4,
-    )
-    waveform = [1 if gate and carrier else 0 for gate, carrier in zip(gate_pattern, subcarrier_pattern)]
-    # CTL_LOADMOD is active-low on this setup, so invert the modulation region
-    # while keeping the trailing inter-frame gap at the idle-low level.
-    waveform = invert_digital_waveform(waveform)
+    # CTL_LOADMOD is driven with the Manchester burst envelope only.
+    # The active half-bit stays continuously ON instead of toggling a digital
+    # subcarrier on DIO0.
+    waveform = list(gate_pattern)
     waveform.extend([0] * gap_samples_from_us(gap_us, timing.sample_rate_hz))
     return waveform
 
@@ -588,7 +593,8 @@ def print_mode_summary(
         print("  Bit order      : LSB first")
         print("  Modulation     : OOK")
         print("  Encoding       : Manchester")
-        print("  DIO0 polarity  : burst region inverted; gap remains idle-low")
+        print("  DIO0 output    : Manchester burst envelope only (no digital subcarrier)")
+        print("  DIO0 polarity  : Manchester burst/idle halves swapped; gap remains idle-low")
     print(f"  Payload bits   : {bit_count}")
     print(f"  Pattern samples: {sample_count}")
     print(f"  Output channel : DIO{DIO_CHANNEL}")
