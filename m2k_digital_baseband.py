@@ -348,10 +348,11 @@ def generate_tag_response(
     payload_bits = bits_from_bytes_lsb_first(data_bytes)
     gate_levels = invert_gate_levels(manchester_gate_levels(payload_bits))
     gate_pattern = oversample_bits(gate_levels, timing.samples_per_half_bit)
-    # CTL_LOADMOD is driven with the Manchester burst envelope only.
-    # The active half-bit stays continuously ON instead of toggling a digital
-    # subcarrier on DIO0.
-    waveform = list(gate_pattern)
+    subcarrier_pattern = generate_square_subcarrier(
+        len(gate_pattern),
+        timing.samples_per_subcarrier_cycle,
+    )
+    waveform = [1 if gate and carrier else 0 for gate, carrier in zip(gate_pattern, subcarrier_pattern)]
     waveform.extend([0] * gap_samples_from_us(gap_us, timing.sample_rate_hz))
     return waveform
 
@@ -593,8 +594,8 @@ def print_mode_summary(
         print("  Bit order      : LSB first")
         print("  Modulation     : OOK")
         print("  Encoding       : Manchester")
-        print("  DIO0 output    : Manchester burst envelope only (no digital subcarrier)")
-        print("  DIO0 polarity  : Manchester burst/idle halves swapped; gap remains idle-low")
+        print("  DIO0 output    : Manchester burst gated with digital subcarrier")
+        print("  DIO0 polarity  : Manchester burst/idle halves swapped for CTL_LOADMOD")
     print(f"  Payload bits   : {bit_count}")
     print(f"  Pattern samples: {sample_count}")
     print(f"  Output channel : DIO{DIO_CHANNEL}")
