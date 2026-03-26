@@ -27,6 +27,7 @@ DEFAULT_ANALOG_OUT_VOLTAGE_V = 1.5
 POWER_SUPPLY_POSITIVE_CHANNEL = 0
 DEFAULT_POWER_SUPPLY_POSITIVE_VOLTAGE_V = 3.3
 DEFAULT_TAG_RESPONSE_HEX = "04 00"
+DEFAULT_FRAME_DELAY_FC = 1172
 _DLL_HANDLES = []
 
 
@@ -127,6 +128,7 @@ class GeneratorSettings:
     tag_response_hex: str = DEFAULT_TAG_RESPONSE_HEX
     data_rate_hz: int = 106_000
     gap_us: float = 0.0
+    frame_delay_fc: int = DEFAULT_FRAME_DELAY_FC
 
 
 MODE_ISO14443A = "MODE_ISO14443A"
@@ -270,6 +272,16 @@ def atqa_bytes() -> bytes:
     return bytes([0x04, 0x00])
 
 
+def bits_with_odd_parity_lsb_first(data: Iterable[int]) -> List[int]:
+    framed_bits: List[int] = []
+    for byte in data:
+        byte_bits = [(byte >> shift) & 0x1 for shift in range(8)]
+        parity_bit = 0 if (sum(byte_bits) % 2) else 1
+        framed_bits.extend(byte_bits)
+        framed_bits.append(parity_bit)
+    return framed_bits
+
+
 def resolve_tag_response_timing(data_rate_hz: int) -> TagResponseTiming:
     if data_rate_hz not in TAG_RESPONSE_SUBCARRIER_DIVISORS:
         supported_rates = ", ".join(str(rate) for rate in TAG_RESPONSE_SUBCARRIER_DIVISORS)
@@ -307,8 +319,10 @@ def gap_samples_from_us(gap_us: float, sample_rate_hz: int) -> int:
     return round((gap_us * 1e-6) * sample_rate_hz)
 
 
-def invert_gate_levels(gate_levels: Sequence[int]) -> List[int]:
-    return [0 if sample else 1 for sample in gate_levels]
+def frame_delay_samples_from_fc(frame_delay_fc: int) -> int:
+    if frame_delay_fc < 0:
+        raise ValueError("frame_delay_fc must be >= 0.")
+    return frame_delay_fc
 
 
 def manchester_gate_levels(bits: Sequence[int]) -> List[int]:
@@ -339,15 +353,25 @@ def generate_square_subcarrier(
     ]
 
 
+def build_tag_response_gate_levels(data_bytes: Iterable[int]) -> List[int]:
+    sof_gate_levels = [1, 0]
+    payload_gate_levels = manchester_gate_levels(bits_with_odd_parity_lsb_first(data_bytes))
+    eof_gate_levels = [0, 0]
+    return sof_gate_levels + payload_gate_levels + eof_gate_levels
+
+
 def generate_tag_response(
     data_bytes: Iterable[int],
     data_rate_hz: int,
     gap_us: float = 0.0,
+    frame_delay_fc: int = DEFAULT_FRAME_DELAY_FC,
 ) -> List[int]:
     timing = resolve_tag_response_timing(data_rate_hz)
-    payload_bits = bits_from_bytes_lsb_first(data_bytes)
-    gate_levels = invert_gate_levels(manchester_gate_levels(payload_bits))
-    gate_pattern = oversample_bits(gate_levels, timing.samples_per_half_bit)
+    gate_levels = build_tag_response_gate_levels(data_bytes)
+    gate_pattern = ([0] * frame_delay_samples_from_fc(frame_delay_fc)) + oversample_bits(
+        gate_levels,
+        timing.samples_per_half_bit,
+    )
     subcarrier_pattern = generate_square_subcarrier(
         len(gate_pattern),
         timing.samples_per_subcarrier_cycle,
@@ -460,6 +484,10 @@ def tag_response_payload_bytes(settings: GeneratorSettings) -> bytes:
     return parse_hex_bytes(settings.tag_response_hex)
 
 
+def tag_response_frame_bits(settings: GeneratorSettings) -> List[int]:
+    return bits_with_odd_parity_lsb_first(tag_response_payload_bytes(settings))
+
+
 def build_output_pattern(
     settings: GeneratorSettings,
     config: ModeConfig,
@@ -474,6 +502,7 @@ def build_output_pattern(
             data_bytes=tag_response_payload_bytes(settings),
             data_rate_hz=settings.data_rate_hz,
             gap_us=settings.gap_us,
+            frame_delay_fc=settings.frame_delay_fc,
         )
     raise ValueError(f"Unsupported signal profile: {settings.signal_profile}")
 
@@ -549,7 +578,7 @@ def mode_choices() -> List[Tuple[str, ModeConfig]]:
 
 def payload_bit_count_for_settings(settings: GeneratorSettings, payload_bits: Sequence[int]) -> int:
     if settings.signal_profile == "tag_response":
-        return len(tag_response_payload_bytes(settings)) * 8
+        return len(tag_response_frame_bits(settings))
     return len(payload_bits)
 
 
@@ -582,6 +611,7 @@ def print_mode_summary(
         timing = resolve_tag_response_timing(settings.data_rate_hz)
         payload_hex = " ".join(f"{byte:02X}" for byte in tag_response_payload_bytes(settings))
         gap_samples = gap_samples_from_us(settings.gap_us, timing.sample_rate_hz)
+        frame_delay_samples = frame_delay_samples_from_fc(settings.frame_delay_fc)
         print(f"  Requested rate : {timing.requested_data_rate_hz:,} bps")
         print(f"  Effective rate : {timing.effective_data_rate_hz:,.1f} bps")
         print(f"  Sample rate    : {timing.sample_rate_hz:,} samples/s")
@@ -589,13 +619,15 @@ def print_mode_summary(
         print(f"  Half-bit samp. : {timing.samples_per_half_bit}")
         print(f"  Bit duration   : {timing.bit_time_us:.3f} us")
         print(f"  Subcarrier     : {timing.subcarrier_freq_hz:,.1f} Hz (fc/{timing.subcarrier_divisor})")
-        print(f"  Gap time       : {settings.gap_us:.3f} us ({gap_samples} samples)")
+        print(f"  Frame delay    : {settings.frame_delay_fc} / fc ({frame_delay_samples} samples)")
+        print(f"  Tail gap       : {settings.gap_us:.3f} us ({gap_samples} samples)")
         print(f"  Tag bytes      : {payload_hex}")
         print("  Bit order      : LSB first")
+        print("  Frame format   : SOF + data bits + odd parity per byte + EOF")
         print("  Modulation     : OOK")
         print("  Encoding       : Manchester")
         print("  DIO0 output    : Manchester burst gated with digital subcarrier")
-        print("  DIO0 polarity  : Manchester burst/idle halves swapped for CTL_LOADMOD")
+        print("  DIO0 polarity  : Manchester burst/idle order direct from encoder")
     print(f"  Payload bits   : {bit_count}")
     print(f"  Pattern samples: {sample_count}")
     print(f"  Output channel : DIO{DIO_CHANNEL}")
@@ -744,6 +776,8 @@ def settings_from_args(args: argparse.Namespace) -> GeneratorSettings:
         settings.data_rate_hz = args.data_rate
     if args.gap_us is not None:
         settings.gap_us = args.gap_us
+    if args.frame_delay_fc is not None:
+        settings.frame_delay_fc = args.frame_delay_fc
 
     if settings.payload_type == "test":
         settings.bit_count = len(test_frame_bits(settings.mode_name))
@@ -827,6 +861,11 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         type=float,
         help="Gap time appended after each tag-response frame, in microseconds.",
     )
+    parser.add_argument(
+        "--frame-delay-fc",
+        type=int,
+        help="Frame delay time before SOF, expressed in carrier cycles (for example 1172 or 1236 at 106 kbps).",
+    )
     return parser.parse_args(argv)
 
 
@@ -839,6 +878,7 @@ def validate_settings(settings: GeneratorSettings) -> None:
         parse_hex_bytes(settings.tag_response_hex)
         resolve_tag_response_timing(settings.data_rate_hz)
         gap_samples_from_us(settings.gap_us, CARRIER_FREQUENCY_HZ)
+        frame_delay_samples_from_fc(settings.frame_delay_fc)
 
 
 def execute_generator(settings: GeneratorSettings, dry_run: bool = False) -> int:
