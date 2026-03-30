@@ -10,7 +10,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, List, Sequence, Tuple
+from typing import Callable, Iterable, List, Sequence
 
 try:
     import serial
@@ -21,13 +21,13 @@ except ImportError:
 
 CARRIER_FREQUENCY_HZ = 13_560_000
 DIO_OUTPUT_CHANNEL = 0
-DIO_TRIGGER_CHANNEL = 1
 DEFAULT_PORT = "COM3"
 DEFAULT_SERIAL_TIMEOUT_S = 1.0
 DEFAULT_COMMAND_DELAY_S = 0.05
 DEFAULT_LOOP_DELAY_S = 0.5
 DEFAULT_PORT_OPEN_DELAY_S = 0.3
 DEFAULT_SETUP_SETTLE_DELAY_S = 0.5
+DEFAULT_TRIGGER_ARM_SETTLE_S = 0.002
 DEFAULT_W1_VOLTAGE_V = 1.5
 DEFAULT_VPLUS_VOLTAGE_V = 3.3
 DEFAULT_TAG_RESPONSE_HEX = "04 00"
@@ -131,6 +131,7 @@ class SyncSettings:
     trigger_timeout_s: float = DEFAULT_TRIGGER_TIMEOUT_S
     trigger_input_sample_rate_hz: int = DEFAULT_TRIGGER_INPUT_SAMPLE_RATE_HZ
     trigger_chunk_samples: int = DEFAULT_TRIGGER_CHUNK_SAMPLES
+    trigger_arm_settle_s: float = DEFAULT_TRIGGER_ARM_SETTLE_S
     w1_voltage_v: float = DEFAULT_W1_VOLTAGE_V
     vplus_voltage_v: float = DEFAULT_VPLUS_VOLTAGE_V
     tag_output_mode: str = TAG_OUTPUT_CYCLIC
@@ -299,28 +300,16 @@ def dio_channel_mask(channel: int) -> int:
     return 1 << channel
 
 
-def sample_level_for_channel(sample_word: int, channel: int) -> int:
-    return 1 if (sample_word & dio_channel_mask(channel)) else 0
-
-
-def levels_for_channel(samples: Sequence[int], channel: int) -> List[int]:
-    return [sample_level_for_channel(sample_word, channel) for sample_word in samples]
-
-
-def find_falling_edge_index(levels: Sequence[int], previous_level: int) -> Tuple[int | None, int]:
-    last_level = previous_level
-    for index, level in enumerate(levels):
-        if last_level == 1 and level == 0:
-            return index, level
-        last_level = level
-    return None, last_level
-
-
-def remaining_fdt_after_chunk_s(frame_delay_fc: int, input_sample_rate_hz: float, chunk_sample_count: int, edge_index: int) -> float:
+def remaining_fdt_after_t1_capture_s(
+    frame_delay_fc: int,
+    input_sample_rate_hz: float,
+    captured_sample_count: int,
+) -> float:
     validate_positive_float(input_sample_rate_hz, "input_sample_rate_hz")
-    if not (0 <= edge_index < chunk_sample_count):
-        raise ValueError("edge_index must be inside the chunk.")
-    samples_after_edge = chunk_sample_count - edge_index - 1
+    if captured_sample_count <= 0:
+        raise ValueError("captured_sample_count must be > 0.")
+    # With digital delay set to zero, the trigger edge becomes the first captured sample.
+    samples_after_edge = max(captured_sample_count - 1, 0)
     fdt_s = frame_delay_fc / CARRIER_FREQUENCY_HZ
     time_after_edge_s = samples_after_edge / input_sample_rate_hz
     return max(0.0, fdt_s - time_after_edge_s)
@@ -431,11 +420,17 @@ def configure_digital_trigger_io(dig, settings: SyncSettings) -> None:
     dig.reset()
     dig.setSampleRateOut(CARRIER_FREQUENCY_HZ)
     dig.setSampleRateIn(settings.trigger_input_sample_rate_hz)
+    try:
+        dig.enableAllOut(False)
+    except Exception:
+        pass
     dig.setDirection(DIO_OUTPUT_CHANNEL, libm2k.DIO_OUTPUT)
-    dig.setDirection(DIO_TRIGGER_CHANNEL, libm2k.DIO_INPUT)
     dig.enableChannel(DIO_OUTPUT_CHANNEL, True)
-    dig.enableChannel(DIO_TRIGGER_CHANNEL, True)
     dig.setValueRaw(DIO_OUTPUT_CHANNEL, 0)
+    try:
+        dig.setOutputMode(DIO_OUTPUT_CHANNEL, libm2k.DIO_PUSHPULL)
+    except Exception:
+        pass
     try:
         dig.setKernelBuffersCountIn(1)
     except Exception:
@@ -450,32 +445,62 @@ def arm_trigger_capture(dig, settings: SyncSettings) -> None:
     dig.startAcquisition(settings.trigger_chunk_samples)
 
 
-def wait_for_d1_falling_edge_armed(
+def configure_t1_falling_edge_trigger(dig) -> None:
+    trigger = dig.getTrigger()
+    trigger.setDigitalMode(libm2k.DIO_OR)
+    trigger.setDigitalSource(libm2k.SRC_TRIGGER_IN)
+    trigger.setDigitalExternalCondition(libm2k.FALLING_EDGE_DIGITAL)
+    trigger.setDigitalDelay(0)
+    trigger.setDigitalStreamingFlag(False)
+
+
+def start_get_samples_worker(dig, sample_count: int) -> tuple[threading.Thread, dict[str, object]]:
+    result: dict[str, object] = {"samples": None, "error": None}
+
+    def worker() -> None:
+        try:
+            result["samples"] = [int(sample) for sample in dig.getSamples(sample_count)]
+        except Exception as exc:  # pragma: no cover - hardware dependent
+            result["error"] = exc
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    return thread, result
+
+
+def complete_get_samples_with_timeout(
     dig,
-    settings: SyncSettings,
+    worker_thread: threading.Thread,
+    result: dict[str, object],
+    timeout_s: float,
     abort_message: Callable[[], str | None] | None = None,
-) -> float:
-    previous_level = int(bool(dig.getValueRaw(DIO_TRIGGER_CHANNEL)))
-    deadline = time.perf_counter() + settings.trigger_timeout_s
-    while time.perf_counter() < deadline:
+) -> List[int]:
+    deadline = time.perf_counter() + timeout_s
+    while worker_thread.is_alive():
         if abort_message is not None:
             message = abort_message()
             if message:
+                try:
+                    dig.cancelAcquisition()
+                except Exception:
+                    pass
+                worker_thread.join(0.2)
                 raise RuntimeError(message)
-        raw_samples = dig.getSamples(settings.trigger_chunk_samples)
-        samples = [int(sample) for sample in raw_samples]
-        if not samples:
-            continue
-        levels = levels_for_channel(samples, DIO_TRIGGER_CHANNEL)
-        edge_index, previous_level = find_falling_edge_index(levels, previous_level)
-        if edge_index is not None:
-            return remaining_fdt_after_chunk_s(
-                frame_delay_fc=settings.frame_delay_fc,
-                input_sample_rate_hz=settings.trigger_input_sample_rate_hz,
-                chunk_sample_count=len(samples),
-                edge_index=edge_index,
-            )
-    raise TimeoutError(f"No falling edge detected on DIO{DIO_TRIGGER_CHANNEL} within {settings.trigger_timeout_s:.3f} s.")
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            try:
+                dig.cancelAcquisition()
+            except Exception:
+                pass
+            worker_thread.join(0.2)
+            raise TimeoutError(f"No falling edge detected on T1 within {timeout_s:.3f} s.")
+        worker_thread.join(min(0.05, remaining))
+
+    if result["error"] is not None:
+        raise RuntimeError(f"Digital acquisition failed: {result['error']}")
+
+    samples = result["samples"]
+    return list(samples) if samples is not None else []
 
 
 def push_pattern_once(dig, pattern: Sequence[int]) -> None:
@@ -508,6 +533,15 @@ def validate_settings(settings: SyncSettings) -> None:
         validate_positive_float(settings.trigger_timeout_s, "trigger_timeout_s")
         validate_positive_int(settings.trigger_input_sample_rate_hz, "trigger_input_sample_rate_hz")
         validate_positive_int(settings.trigger_chunk_samples, "trigger_chunk_samples")
+        if settings.trigger_arm_settle_s < 0:
+            raise ValueError("trigger_arm_settle_s must be >= 0.")
+        trigger_capture_time_s = max(settings.trigger_chunk_samples - 1, 0) / settings.trigger_input_sample_rate_hz
+        frame_delay_s = settings.frame_delay_fc / CARRIER_FREQUENCY_HZ
+        if trigger_capture_time_s >= frame_delay_s:
+            raise ValueError(
+                "trigger_chunk_samples at the selected trigger_input_rate consumes the full FDT window. "
+                "Reduce --trigger-chunk-samples or increase --trigger-input-rate."
+            )
 
     if settings.frame_delay_fc < 0:
         raise ValueError("frame_delay_fc must be >= 0.")
@@ -547,6 +581,12 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--trigger-timeout-s", type=float, default=DEFAULT_TRIGGER_TIMEOUT_S)
     parser.add_argument("--trigger-input-rate", type=int, default=DEFAULT_TRIGGER_INPUT_SAMPLE_RATE_HZ)
     parser.add_argument("--trigger-chunk-samples", type=int, default=DEFAULT_TRIGGER_CHUNK_SAMPLES)
+    parser.add_argument(
+        "--trigger-arm-settle-s",
+        type=float,
+        default=DEFAULT_TRIGGER_ARM_SETTLE_S,
+        help="Wait time after arming the T1 trigger before sending the reader command.",
+    )
     parser.add_argument("--w1-voltage", type=float, default=DEFAULT_W1_VOLTAGE_V)
     parser.add_argument("--vplus", type=float, default=DEFAULT_VPLUS_VOLTAGE_V)
     parser.add_argument("--dry-run", action="store_true", help="Validate configuration and print the planned flow.")
@@ -571,6 +611,7 @@ def settings_from_args(args: argparse.Namespace) -> SyncSettings:
         trigger_timeout_s=args.trigger_timeout_s,
         trigger_input_sample_rate_hz=args.trigger_input_rate,
         trigger_chunk_samples=args.trigger_chunk_samples,
+        trigger_arm_settle_s=args.trigger_arm_settle_s,
         w1_voltage_v=args.w1_voltage,
         vplus_voltage_v=args.vplus,
         dry_run=args.dry_run,
@@ -601,10 +642,11 @@ def print_summary(settings: SyncSettings, pattern: Sequence[int], timing: TagRes
     if settings.mode == MODE_TAG:
         print(f"  Tag output mode : {settings.tag_output_mode}")
     if settings.mode == MODE_COMBINED:
-        print(f"  Trigger input   : DIO{DIO_TRIGGER_CHANNEL} falling edge")
+        print("  Trigger input   : T1 falling edge")
         print(f"  Trigger rate    : {settings.trigger_input_sample_rate_hz:,} samples/s")
-        print(f"  Trigger chunk   : {settings.trigger_chunk_samples} samples")
-        print("  Timing model    : D1 falling edge -> wait FDT in software -> emit SOF/ATQA/EOF")
+        print(f"  Trigger capture : {settings.trigger_chunk_samples} post-trigger samples")
+        print(f"  Arm settle      : {settings.trigger_arm_settle_s:.6f} s")
+        print("  Timing model    : T1 falling edge -> capture window -> wait remaining FDT -> emit SOF/ATQA/EOF")
 
 
 def build_tag_pattern(settings: SyncSettings, include_frame_delay: bool) -> tuple[TagResponseTiming, List[int]]:
@@ -770,7 +812,11 @@ def run_sync_once(settings: SyncSettings) -> int:
         ctx, aout, pwr = initialize_m2k_power_and_bias(settings)
         dig = ctx.getDigital()
         configure_digital_trigger_io(dig, settings)
+        configure_t1_falling_edge_trigger(dig)
         arm_trigger_capture(dig, settings)
+        worker_thread, capture_result = start_get_samples_worker(dig, settings.trigger_chunk_samples)
+        if settings.trigger_arm_settle_s > 0:
+            time.sleep(settings.trigger_arm_settle_s)
 
         def send_reader_command() -> None:
             try:
@@ -790,7 +836,18 @@ def run_sync_once(settings: SyncSettings) -> int:
 
         sender = threading.Thread(target=send_reader_command, daemon=True)
         sender.start()
-        remaining_fdt_s = wait_for_d1_falling_edge_armed(dig, settings, abort_message=abort_message)
+        captured_samples = complete_get_samples_with_timeout(
+            dig,
+            worker_thread,
+            capture_result,
+            settings.trigger_timeout_s,
+            abort_message=abort_message,
+        )
+        remaining_fdt_s = remaining_fdt_after_t1_capture_s(
+            frame_delay_fc=settings.frame_delay_fc,
+            input_sample_rate_hz=settings.trigger_input_sample_rate_hz,
+            captured_sample_count=len(captured_samples),
+        )
         if reader_state["error"]:
             raise RuntimeError(reader_state["error"])
         if remaining_fdt_s > 0:
