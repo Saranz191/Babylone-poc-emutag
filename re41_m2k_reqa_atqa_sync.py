@@ -6,11 +6,10 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, List, Sequence
+from typing import Iterable, List, Sequence
 
 try:
     import serial
@@ -20,7 +19,8 @@ except ImportError:
 
 
 CARRIER_FREQUENCY_HZ = 13_560_000
-DIO_OUTPUT_CHANNEL = 0
+TAG_ANALOG_OUTPUT_CHANNEL = 1
+BIAS_ANALOG_OUTPUT_CHANNEL = 0
 DEFAULT_PORT = "COM3"
 DEFAULT_SERIAL_TIMEOUT_S = 1.0
 DEFAULT_COMMAND_DELAY_S = 0.05
@@ -28,7 +28,8 @@ DEFAULT_LOOP_DELAY_S = 0.5
 DEFAULT_PORT_OPEN_DELAY_S = 0.3
 DEFAULT_SETUP_SETTLE_DELAY_S = 0.5
 DEFAULT_TRIGGER_ARM_SETTLE_S = 0.002
-DEFAULT_W1_VOLTAGE_V = 1.5
+DEFAULT_W2_AMPLITUDE_V = 3.3
+DEFAULT_W1_BIAS_VOLTAGE_V = 1.5
 DEFAULT_VPLUS_VOLTAGE_V = 3.3
 DEFAULT_TAG_RESPONSE_HEX = "04 00"
 DEFAULT_FRAME_DELAY_FC = 1172
@@ -132,7 +133,8 @@ class SyncSettings:
     trigger_input_sample_rate_hz: int = DEFAULT_TRIGGER_INPUT_SAMPLE_RATE_HZ
     trigger_chunk_samples: int = DEFAULT_TRIGGER_CHUNK_SAMPLES
     trigger_arm_settle_s: float = DEFAULT_TRIGGER_ARM_SETTLE_S
-    w1_voltage_v: float = DEFAULT_W1_VOLTAGE_V
+    w1_bias_voltage_v: float = DEFAULT_W1_BIAS_VOLTAGE_V
+    w2_amplitude_v: float = DEFAULT_W2_AMPLITUDE_V
     vplus_voltage_v: float = DEFAULT_VPLUS_VOLTAGE_V
     tag_output_mode: str = TAG_OUTPUT_CYCLIC
     dry_run: bool = False
@@ -160,11 +162,6 @@ TAG_RESPONSE_BIT_DIVISORS = {
 
 
 def validate_positive_float(value: float, label: str) -> None:
-    if value <= 0:
-        raise ValueError(f"{label} must be > 0.")
-
-
-def validate_positive_int(value: int, label: str) -> None:
     if value <= 0:
         raise ValueError(f"{label} must be > 0.")
 
@@ -296,25 +293,6 @@ def enforce_pattern_constraints(pattern: Sequence[int]) -> List[int]:
     return constrained
 
 
-def dio_channel_mask(channel: int) -> int:
-    return 1 << channel
-
-
-def remaining_fdt_after_t1_capture_s(
-    frame_delay_fc: int,
-    input_sample_rate_hz: float,
-    captured_sample_count: int,
-) -> float:
-    validate_positive_float(input_sample_rate_hz, "input_sample_rate_hz")
-    if captured_sample_count <= 0:
-        raise ValueError("captured_sample_count must be > 0.")
-    # With digital delay set to zero, the trigger edge becomes the first captured sample.
-    samples_after_edge = max(captured_sample_count - 1, 0)
-    fdt_s = frame_delay_fc / CARRIER_FREQUENCY_HZ
-    time_after_edge_s = samples_after_edge / input_sample_rate_hz
-    return max(0.0, fdt_s - time_after_edge_s)
-
-
 class RE41SerialClient:
     def __init__(self, port: str, timeout: float) -> None:
         self.port = port
@@ -373,11 +351,14 @@ def open_m2k_context():
     return ctx
 
 
-def configure_constant_analog_output(ctx, settings: SyncSettings):
+def configure_tag_analog_output(ctx, settings: SyncSettings) -> object:
     aout = ctx.getAnalogOut()
     aout.reset()
-    aout.enableChannel(0, True)
-    aout.setVoltage(0, settings.w1_voltage_v)
+    aout.enableChannel(BIAS_ANALOG_OUTPUT_CHANNEL, True)
+    aout.setVoltage(BIAS_ANALOG_OUTPUT_CHANNEL, settings.w1_bias_voltage_v)
+    aout.enableChannel(TAG_ANALOG_OUTPUT_CHANNEL, True)
+    aout.setSampleRate(TAG_ANALOG_OUTPUT_CHANNEL, CARRIER_FREQUENCY_HZ)
+    aout.setVoltage(TAG_ANALOG_OUTPUT_CHANNEL, 0.0)
     return aout
 
 
@@ -392,7 +373,7 @@ def configure_positive_power_supply(ctx, settings: SyncSettings):
 def initialize_m2k_power_and_bias(settings: SyncSettings):
     ctx = open_m2k_context()
     ctx.calibrateDAC()
-    aout = configure_constant_analog_output(ctx, settings)
+    aout = configure_tag_analog_output(ctx, settings)
     pwr = configure_positive_power_supply(ctx, settings)
     return ctx, aout, pwr
 
@@ -400,11 +381,23 @@ def initialize_m2k_power_and_bias(settings: SyncSettings):
 def shutdown_m2k_power_and_bias(ctx, aout, pwr) -> None:
     if aout is not None:
         try:
-            aout.setVoltage(0, 0.0)
+            aout.stop()
         except Exception:
             pass
         try:
-            aout.enableChannel(0, False)
+            aout.setVoltage(BIAS_ANALOG_OUTPUT_CHANNEL, 0.0)
+        except Exception:
+            pass
+        try:
+            aout.enableChannel(BIAS_ANALOG_OUTPUT_CHANNEL, False)
+        except Exception:
+            pass
+        try:
+            aout.setVoltage(TAG_ANALOG_OUTPUT_CHANNEL, 0.0)
+        except Exception:
+            pass
+        try:
+            aout.enableChannel(TAG_ANALOG_OUTPUT_CHANNEL, False)
         except Exception:
             pass
     if pwr is not None:
@@ -416,101 +409,53 @@ def shutdown_m2k_power_and_bias(ctx, aout, pwr) -> None:
         libm2k.contextClose(ctx)
 
 
-def configure_digital_trigger_io(dig, settings: SyncSettings) -> None:
-    dig.reset()
-    dig.setSampleRateOut(CARRIER_FREQUENCY_HZ)
-    dig.setSampleRateIn(settings.trigger_input_sample_rate_hz)
+def analog_waveform_from_pattern(pattern: Sequence[int], high_voltage_v: float) -> List[float]:
+    return [high_voltage_v if sample else 0.0 for sample in pattern]
+
+
+def push_w2_pattern_once(aout, waveform: Sequence[float]) -> None:
+    aout.setCyclic(False)
+    aout.push(TAG_ANALOG_OUTPUT_CHANNEL, list(waveform))
+
+
+def push_w2_pattern_cyclic(aout, waveform: Sequence[float]) -> None:
+    aout.setCyclic(True)
+    aout.push(TAG_ANALOG_OUTPUT_CHANNEL, list(waveform))
+
+
+def prepare_w2_hardware_trigger_on_t1_falling_edge(
+    aout,
+    waveform: Sequence[float],
+    *,
+    rearm_on_trigger: bool,
+) -> None:
     try:
-        dig.enableAllOut(False)
-    except Exception:
-        pass
-    dig.setDirection(DIO_OUTPUT_CHANNEL, libm2k.DIO_OUTPUT)
-    dig.enableChannel(DIO_OUTPUT_CHANNEL, True)
-    dig.setValueRaw(DIO_OUTPUT_CHANNEL, 0)
-    try:
-        dig.setOutputMode(DIO_OUTPUT_CHANNEL, libm2k.DIO_PUSHPULL)
-    except Exception:
-        pass
-    try:
-        dig.setKernelBuffersCountIn(1)
-    except Exception:
-        pass
-    try:
-        dig.setKernelBuffersCountOut(1)
-    except Exception:
-        pass
+        trigger = aout.getTrigger()
+        aout.setBufferRearmOnTrigger(rearm_on_trigger)
+        aout.setCyclic(rearm_on_trigger)
+        aout.setVoltage(TAG_ANALOG_OUTPUT_CHANNEL, 0.0)
+        trigger.setAnalogOutTriggerSource(libm2k.TRIGGER_TI)
+        trigger.setAnalogOutTriggerCondition(libm2k.FALLING_EDGE_OUT)
+        trigger.setAnalogOutTriggerStatus(libm2k.DISABLED)
+        aout.push(TAG_ANALOG_OUTPUT_CHANNEL, list(waveform))
+        trigger.setAnalogOutTriggerStatus(libm2k.START)
+    except Exception as exc:  # pragma: no cover - hardware dependent
+        raise RuntimeError(
+            "Failed to prepare W2 hardware trigger on T1/TI. "
+            "This path needs libm2k/firmware support for AnalogOut hardware triggering."
+        ) from exc
 
 
-def arm_trigger_capture(dig, settings: SyncSettings) -> None:
-    dig.startAcquisition(settings.trigger_chunk_samples)
-
-
-def configure_t1_falling_edge_trigger(dig) -> None:
-    trigger = dig.getTrigger()
-    trigger.setDigitalMode(libm2k.DIO_OR)
-    trigger.setDigitalSource(libm2k.SRC_TRIGGER_IN)
-    trigger.setDigitalExternalCondition(libm2k.FALLING_EDGE_DIGITAL)
-    trigger.setDigitalDelay(0)
-    trigger.setDigitalStreamingFlag(False)
-
-
-def start_get_samples_worker(dig, sample_count: int) -> tuple[threading.Thread, dict[str, object]]:
-    result: dict[str, object] = {"samples": None, "error": None}
-
-    def worker() -> None:
-        try:
-            result["samples"] = [int(sample) for sample in dig.getSamples(sample_count)]
-        except Exception as exc:  # pragma: no cover - hardware dependent
-            result["error"] = exc
-
-    thread = threading.Thread(target=worker, daemon=True)
-    thread.start()
-    return thread, result
-
-
-def complete_get_samples_with_timeout(
-    dig,
-    worker_thread: threading.Thread,
-    result: dict[str, object],
-    timeout_s: float,
-    abort_message: Callable[[], str | None] | None = None,
-) -> List[int]:
+def wait_for_w2_push_completion(aout, timeout_s: float) -> None:
     deadline = time.perf_counter() + timeout_s
-    while worker_thread.is_alive():
-        if abort_message is not None:
-            message = abort_message()
-            if message:
-                try:
-                    dig.cancelAcquisition()
-                except Exception:
-                    pass
-                worker_thread.join(0.2)
-                raise RuntimeError(message)
-        remaining = deadline - time.perf_counter()
-        if remaining <= 0:
-            try:
-                dig.cancelAcquisition()
-            except Exception:
-                pass
-            worker_thread.join(0.2)
-            raise TimeoutError(f"No falling edge detected on T1 within {timeout_s:.3f} s.")
-        worker_thread.join(min(0.05, remaining))
-
-    if result["error"] is not None:
-        raise RuntimeError(f"Digital acquisition failed: {result['error']}")
-
-    samples = result["samples"]
-    return list(samples) if samples is not None else []
-
-
-def push_pattern_once(dig, pattern: Sequence[int]) -> None:
-    dig.setCyclic(False)
-    dig.push(list(pattern))
-
-
-def push_pattern_cyclic(dig, pattern: Sequence[int]) -> None:
-    dig.setCyclic(True)
-    dig.push(list(pattern))
+    while time.perf_counter() < deadline:
+        if aout.isPushDone(TAG_ANALOG_OUTPUT_CHANNEL):
+            return
+        time.sleep(0.001)
+    raise TimeoutError(
+        f"W2 did not complete playback within {timeout_s:.3f} s. "
+        "Check the T1 trigger wiring and AnalogOut trigger support."
+    )
 
 
 def validate_settings(settings: SyncSettings) -> None:
@@ -524,24 +469,17 @@ def validate_settings(settings: SyncSettings) -> None:
         validate_positive_float(settings.serial_timeout_s, "serial_timeout_s")
         validate_positive_float(settings.reader_command_delay_s, "reader_command_delay_s")
         validate_positive_float(settings.loop_delay_s, "loop_delay_s")
+        validate_positive_float(settings.w1_bias_voltage_v, "w1_bias_voltage_v")
 
     if settings.mode in (MODE_TAG, MODE_COMBINED):
         parse_hex_bytes(settings.tag_bytes_hex)
         resolve_tag_response_timing(settings.data_rate_hz)
+        validate_positive_float(settings.w2_amplitude_v, "w2_amplitude_v")
 
     if settings.mode == MODE_COMBINED:
         validate_positive_float(settings.trigger_timeout_s, "trigger_timeout_s")
-        validate_positive_int(settings.trigger_input_sample_rate_hz, "trigger_input_sample_rate_hz")
-        validate_positive_int(settings.trigger_chunk_samples, "trigger_chunk_samples")
         if settings.trigger_arm_settle_s < 0:
             raise ValueError("trigger_arm_settle_s must be >= 0.")
-        trigger_capture_time_s = max(settings.trigger_chunk_samples - 1, 0) / settings.trigger_input_sample_rate_hz
-        frame_delay_s = settings.frame_delay_fc / CARRIER_FREQUENCY_HZ
-        if trigger_capture_time_s >= frame_delay_s:
-            raise ValueError(
-                "trigger_chunk_samples at the selected trigger_input_rate consumes the full FDT window. "
-                "Reduce --trigger-chunk-samples or increase --trigger-input-rate."
-            )
 
     if settings.frame_delay_fc < 0:
         raise ValueError("frame_delay_fc must be >= 0.")
@@ -576,18 +514,45 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         "--tag-output-mode",
         default=TAG_OUTPUT_CYCLIC,
         choices=(TAG_OUTPUT_ONESHOT, TAG_OUTPUT_CYCLIC),
-        help="Tag standalone output mode. Ignored in combined mode.",
+        help="In tag mode: direct one-shot/cyclic W2 output. In combined mode: oneshot = arm per transaction, cyclic = rearm the same W2 frame on every T1/TI trigger.",
     )
     parser.add_argument("--trigger-timeout-s", type=float, default=DEFAULT_TRIGGER_TIMEOUT_S)
-    parser.add_argument("--trigger-input-rate", type=int, default=DEFAULT_TRIGGER_INPUT_SAMPLE_RATE_HZ)
-    parser.add_argument("--trigger-chunk-samples", type=int, default=DEFAULT_TRIGGER_CHUNK_SAMPLES)
+    parser.add_argument(
+        "--trigger-input-rate",
+        type=int,
+        default=DEFAULT_TRIGGER_INPUT_SAMPLE_RATE_HZ,
+        help="Legacy digital-trigger sampling rate retained for CLI compatibility; not used by the W2 hardware-trigger path.",
+    )
+    parser.add_argument(
+        "--trigger-chunk-samples",
+        type=int,
+        default=DEFAULT_TRIGGER_CHUNK_SAMPLES,
+        help="Legacy digital-trigger capture depth retained for CLI compatibility; not used by the W2 hardware-trigger path.",
+    )
     parser.add_argument(
         "--trigger-arm-settle-s",
         type=float,
         default=DEFAULT_TRIGGER_ARM_SETTLE_S,
         help="Wait time after arming the T1 trigger before sending the reader command.",
     )
-    parser.add_argument("--w1-voltage", type=float, default=DEFAULT_W1_VOLTAGE_V)
+    parser.add_argument(
+        "--w1-bias-voltage",
+        type=float,
+        default=DEFAULT_W1_BIAS_VOLTAGE_V,
+        help="Initial DC bias level on W1 in volts.",
+    )
+    parser.add_argument(
+        "--w2-amplitude",
+        type=float,
+        default=DEFAULT_W2_AMPLITUDE_V,
+        help="High level of the W2 tag-emulation waveform in volts.",
+    )
+    parser.add_argument(
+        "--w1-voltage",
+        dest="w2_amplitude",
+        type=float,
+        help=argparse.SUPPRESS,
+    )
     parser.add_argument("--vplus", type=float, default=DEFAULT_VPLUS_VOLTAGE_V)
     parser.add_argument("--dry-run", action="store_true", help="Validate configuration and print the planned flow.")
     return parser.parse_args(argv)
@@ -612,7 +577,8 @@ def settings_from_args(args: argparse.Namespace) -> SyncSettings:
         trigger_input_sample_rate_hz=args.trigger_input_rate,
         trigger_chunk_samples=args.trigger_chunk_samples,
         trigger_arm_settle_s=args.trigger_arm_settle_s,
-        w1_voltage_v=args.w1_voltage,
+        w1_bias_voltage_v=args.w1_bias_voltage,
+        w2_amplitude_v=args.w2_amplitude,
         vplus_voltage_v=args.vplus,
         dry_run=args.dry_run,
     )
@@ -625,7 +591,8 @@ def print_summary(settings: SyncSettings, pattern: Sequence[int], timing: TagRes
     print("RE41 + ADALM2000 Control Configuration")
     print(f"  Mode            : {settings.mode}")
     print(f"  M2K V+          : {settings.vplus_voltage_v:.3f} V")
-    print(f"  M2K W1          : {settings.w1_voltage_v:.3f} V")
+    print(f"  W1 bias         : {settings.w1_bias_voltage_v:.3f} V")
+    print(f"  W2 amplitude    : {settings.w2_amplitude_v:.3f} V")
     if settings.mode in (MODE_READER, MODE_COMBINED):
         print(f"  RE41 port       : {settings.port}")
         print(f"  Setup command   : {settings.reader_setup_command}")
@@ -638,15 +605,17 @@ def print_summary(settings: SyncSettings, pattern: Sequence[int], timing: TagRes
         print(f"  Frame delay     : {settings.frame_delay_fc} / fc")
         print(f"  Tail gap        : {settings.gap_us:.3f} us")
         print(f"  Pattern samples : {len(pattern)}")
-        print(f"  DIO output      : DIO{DIO_OUTPUT_CHANNEL} -> CTL_LOADMOD")
+        print("  W2 output       : W2 -> CTL_LOADMOD")
     if settings.mode == MODE_TAG:
         print(f"  Tag output mode : {settings.tag_output_mode}")
     if settings.mode == MODE_COMBINED:
-        print("  Trigger input   : T1 falling edge")
-        print(f"  Trigger rate    : {settings.trigger_input_sample_rate_hz:,} samples/s")
-        print(f"  Trigger capture : {settings.trigger_chunk_samples} post-trigger samples")
+        print(f"  Tag output mode : {settings.tag_output_mode}")
+        print("  Trigger input   : T1/TI falling edge")
         print(f"  Arm settle      : {settings.trigger_arm_settle_s:.6f} s")
-        print("  Timing model    : T1 falling edge -> capture window -> wait remaining FDT -> emit SOF/ATQA/EOF")
+        if settings.tag_output_mode == TAG_OUTPUT_CYCLIC:
+            print("  Timing model    : T1/TI falling edge -> W2 hardware trigger with buffer rearm -> repeated FDT + SOF/ATQA/EOF")
+        else:
+            print("  Timing model    : T1/TI falling edge -> W2 hardware trigger -> buffered FDT + SOF/ATQA/EOF")
 
 
 def build_tag_pattern(settings: SyncSettings, include_frame_delay: bool) -> tuple[TagResponseTiming, List[int]]:
@@ -663,6 +632,12 @@ def build_tag_pattern(settings: SyncSettings, include_frame_delay: bool) -> tupl
     return timing, pattern
 
 
+def build_tag_waveform(settings: SyncSettings, include_frame_delay: bool) -> tuple[TagResponseTiming, List[int], List[float]]:
+    timing, pattern = build_tag_pattern(settings, include_frame_delay=include_frame_delay)
+    waveform = analog_waveform_from_pattern(pattern, settings.w2_amplitude_v)
+    return timing, pattern, waveform
+
+
 def run_reader_only(settings: SyncSettings) -> int:
     print("")
     print("Reader standalone mode")
@@ -670,7 +645,8 @@ def run_reader_only(settings: SyncSettings) -> int:
     print(f"  Setup command  : {settings.reader_setup_command}")
     print(f"  Reader command : {settings.reader_command}")
     print(f"  M2K V+         : {settings.vplus_voltage_v:.3f} V")
-    print(f"  M2K W1         : {settings.w1_voltage_v:.3f} V")
+    print(f"  W1 bias        : {settings.w1_bias_voltage_v:.3f} V")
+    print(f"  W2 amplitude   : {settings.w2_amplitude_v:.3f} V")
     print(f"  Loop           : {'on' if settings.loop else 'off'}")
     if settings.loop:
         print(f"  Loop delay     : {settings.loop_delay_s:.3f} s")
@@ -729,7 +705,7 @@ def run_reader_only(settings: SyncSettings) -> int:
 
 
 def run_tag_only(settings: SyncSettings) -> int:
-    timing, pattern = build_tag_pattern(settings, include_frame_delay=True)
+    timing, pattern, waveform = build_tag_waveform(settings, include_frame_delay=True)
     print_summary(settings, pattern, timing)
 
     if settings.dry_run:
@@ -738,34 +714,22 @@ def run_tag_only(settings: SyncSettings) -> int:
         return 0
 
     ctx = None
-    dig = None
     aout = None
     pwr = None
     try:
         ctx, aout, pwr = initialize_m2k_power_and_bias(settings)
-        dig = ctx.getDigital()
-        dig.reset()
-        dig.setSampleRateOut(CARRIER_FREQUENCY_HZ)
-        dig.setDirection(DIO_OUTPUT_CHANNEL, libm2k.DIO_OUTPUT)
-        dig.enableChannel(DIO_OUTPUT_CHANNEL, True)
-        dig.setValueRaw(DIO_OUTPUT_CHANNEL, 0)
-        try:
-            dig.setKernelBuffersCountOut(1)
-        except Exception:
-            pass
 
         if settings.tag_output_mode == TAG_OUTPUT_CYCLIC:
-            push_pattern_cyclic(dig, pattern)
+            push_w2_pattern_cyclic(aout, waveform)
             print("")
-            print("Tag standalone cyclic output started. Press Ctrl+C to stop.")
+            print("Tag standalone cyclic W2 output started. Press Ctrl+C to stop.")
             while True:
                 time.sleep(0.5)
         else:
-            push_pattern_once(dig, pattern)
-            time.sleep(len(pattern) / timing.sample_rate_hz)
-            dig.setValueRaw(DIO_OUTPUT_CHANNEL, 0)
+            push_w2_pattern_once(aout, waveform)
+            wait_for_w2_push_completion(aout, (len(waveform) / timing.sample_rate_hz) + 0.5)
             print("")
-            print("Tag standalone one-shot output completed.")
+            print("Tag standalone one-shot W2 output completed.")
             return 0
     except KeyboardInterrupt:
         print("")
@@ -775,16 +739,11 @@ def run_tag_only(settings: SyncSettings) -> int:
         print(f"Error: {exc}")
         return 1
     finally:
-        if dig is not None:
-            try:
-                dig.stopBufferOut()
-            except Exception:
-                pass
         shutdown_m2k_power_and_bias(ctx, aout, pwr)
 
 
 def run_sync_once(settings: SyncSettings) -> int:
-    timing, pattern = build_tag_pattern(settings, include_frame_delay=False)
+    timing, pattern, waveform = build_tag_waveform(settings, include_frame_delay=True)
     print_summary(settings, pattern, timing)
 
     if settings.dry_run:
@@ -794,11 +753,10 @@ def run_sync_once(settings: SyncSettings) -> int:
 
     client = RE41SerialClient(settings.port, settings.serial_timeout_s)
     ctx = None
-    dig = None
     aout = None
     pwr = None
     reader_output = {"setup": "", "command": ""}
-    reader_state = {"done": False, "error": None}
+    playback_timeout_s = settings.trigger_timeout_s + (len(waveform) / timing.sample_rate_hz) + 0.5
 
     try:
         client.open()
@@ -810,63 +768,46 @@ def run_sync_once(settings: SyncSettings) -> int:
             )
 
         ctx, aout, pwr = initialize_m2k_power_and_bias(settings)
-        dig = ctx.getDigital()
-        configure_digital_trigger_io(dig, settings)
-        configure_t1_falling_edge_trigger(dig)
-        arm_trigger_capture(dig, settings)
-        worker_thread, capture_result = start_get_samples_worker(dig, settings.trigger_chunk_samples)
-        if settings.trigger_arm_settle_s > 0:
-            time.sleep(settings.trigger_arm_settle_s)
+        iteration = 0
 
-        def send_reader_command() -> None:
-            try:
-                reader_output["command"] = client.send_cmd(settings.reader_command, settings.reader_command_delay_s)
-                if reader_response_indicates_error(reader_output["command"]):
-                    reader_state["error"] = (
-                        "RE41 rejected reader_command. Replace --reader-command with the real REQA syntax.\n"
-                        f"Raw RE41 response:\n{reader_output['command']}"
-                    )
-            except Exception as exc:
-                reader_state["error"] = f"Failed while sending reader_command: {exc}"
-            finally:
-                reader_state["done"] = True
+        while True:
+            iteration += 1
+            if iteration == 1 or settings.tag_output_mode == TAG_OUTPUT_ONESHOT:
+                prepare_w2_hardware_trigger_on_t1_falling_edge(
+                    aout,
+                    waveform,
+                    rearm_on_trigger=(settings.tag_output_mode == TAG_OUTPUT_CYCLIC),
+                )
+                if settings.trigger_arm_settle_s > 0:
+                    time.sleep(settings.trigger_arm_settle_s)
 
-        def abort_message() -> str | None:
-            return reader_state["error"]
+            reader_output["command"] = client.send_cmd(settings.reader_command, settings.reader_command_delay_s)
+            if reader_response_indicates_error(reader_output["command"]):
+                raise RuntimeError(
+                    "RE41 rejected reader_command. Replace --reader-command with the real REQA syntax.\n"
+                    f"Raw RE41 response:\n{reader_output['command']}"
+                )
+            wait_for_w2_push_completion(aout, playback_timeout_s)
 
-        sender = threading.Thread(target=send_reader_command, daemon=True)
-        sender.start()
-        captured_samples = complete_get_samples_with_timeout(
-            dig,
-            worker_thread,
-            capture_result,
-            settings.trigger_timeout_s,
-            abort_message=abort_message,
-        )
-        remaining_fdt_s = remaining_fdt_after_t1_capture_s(
-            frame_delay_fc=settings.frame_delay_fc,
-            input_sample_rate_hz=settings.trigger_input_sample_rate_hz,
-            captured_sample_count=len(captured_samples),
-        )
-        if reader_state["error"]:
-            raise RuntimeError(reader_state["error"])
-        if remaining_fdt_s > 0:
-            time.sleep(remaining_fdt_s)
-        if reader_state["error"]:
-            raise RuntimeError(reader_state["error"])
-        push_pattern_once(dig, pattern)
-        time.sleep(len(pattern) / timing.sample_rate_hz)
-        dig.setValueRaw(DIO_OUTPUT_CHANNEL, 0)
-        sender.join(timeout=settings.serial_timeout_s + settings.reader_command_delay_s + 0.5)
-        if reader_state["error"]:
-            raise RuntimeError(reader_state["error"])
+            print("")
+            if settings.loop:
+                if settings.tag_output_mode == TAG_OUTPUT_CYCLIC:
+                    print(f"Combined loop iteration {iteration} completed with W2 trigger rearm.")
+                else:
+                    print(f"Combined loop iteration {iteration} completed with W2 re-armed one-shot.")
+            else:
+                if settings.tag_output_mode == TAG_OUTPUT_CYCLIC:
+                    print("Reader command sent and one T1/TI-triggered W2 tag response completed with trigger rearm enabled.")
+                else:
+                    print("Reader command sent and one T1/TI-triggered W2 tag response completed.")
+            if reader_output["command"]:
+                print("RE41 response:")
+                print(reader_output["command"])
 
-        print("")
-        print("Reader command sent and one synchronized tag response emitted.")
-        if reader_output["command"]:
-            print("RE41 response:")
-            print(reader_output["command"])
-        return 0
+            if not settings.loop:
+                return 0
+            if settings.loop_delay_s > 0:
+                time.sleep(settings.loop_delay_s)
     except KeyboardInterrupt:
         print("")
         print("Stopped by user.")
@@ -875,15 +816,6 @@ def run_sync_once(settings: SyncSettings) -> int:
         print(f"Error: {exc}")
         return 1
     finally:
-        if dig is not None:
-            try:
-                dig.stopBufferOut()
-            except Exception:
-                pass
-            try:
-                dig.stopAcquisition()
-            except Exception:
-                pass
         shutdown_m2k_power_and_bias(ctx, aout, pwr)
         client.close()
 
