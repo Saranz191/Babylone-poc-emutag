@@ -191,6 +191,24 @@ def reader_response_indicates_error(raw_response: str) -> bool:
     return any(marker in lowered for marker in error_markers)
 
 
+def reader_response_status(raw_response: str) -> str:
+    cleaned = raw_response.strip()
+    if not cleaned:
+        return "empty"
+    if reader_response_indicates_error(cleaned):
+        return "error"
+    return "ok"
+
+
+def print_reader_response(label: str, raw_response: str) -> None:
+    print(f"RE41 {label} status   : {reader_response_status(raw_response)}")
+    print(f"RE41 {label} response :")
+    if raw_response.strip():
+        print(raw_response)
+    else:
+        print("<empty>")
+
+
 def normalize_hex_bytes(raw_hex: str) -> str:
     cleaned = raw_hex.replace(",", " ").replace("_", " ").strip()
     if not cleaned:
@@ -476,8 +494,9 @@ def validate_settings(settings: SyncSettings) -> None:
         resolve_tag_response_timing(settings.data_rate_hz)
         validate_positive_float(settings.w2_amplitude_v, "w2_amplitude_v")
 
-    if settings.mode == MODE_COMBINED:
+    if settings.mode in (MODE_TAG, MODE_COMBINED):
         validate_positive_float(settings.trigger_timeout_s, "trigger_timeout_s")
+    if settings.mode in (MODE_TAG, MODE_COMBINED):
         if settings.trigger_arm_settle_s < 0:
             raise ValueError("trigger_arm_settle_s must be >= 0.")
 
@@ -514,7 +533,7 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         "--tag-output-mode",
         default=TAG_OUTPUT_CYCLIC,
         choices=(TAG_OUTPUT_ONESHOT, TAG_OUTPUT_CYCLIC),
-        help="In tag mode: direct one-shot/cyclic W2 output. In combined mode: oneshot = arm per transaction, cyclic = rearm the same W2 frame on every T1/TI trigger.",
+        help="Hardware-triggered W2 output mode. oneshot = arm one T1/TI-triggered response, cyclic = rearm the same W2 frame on every T1/TI trigger.",
     )
     parser.add_argument("--trigger-timeout-s", type=float, default=DEFAULT_TRIGGER_TIMEOUT_S)
     parser.add_argument(
@@ -595,7 +614,8 @@ def print_summary(settings: SyncSettings, pattern: Sequence[int], timing: TagRes
     print(f"  W2 amplitude    : {settings.w2_amplitude_v:.3f} V")
     if settings.mode in (MODE_READER, MODE_COMBINED):
         print(f"  RE41 port       : {settings.port}")
-        print(f"  Setup command   : {settings.reader_setup_command}")
+        if settings.mode == MODE_READER:
+            print(f"  Setup command   : {settings.reader_setup_command}")
         print(f"  Reader command  : {settings.reader_command}")
     if settings.mode in (MODE_TAG, MODE_COMBINED):
         print(f"  Tag bytes       : {settings.tag_bytes_hex}")
@@ -608,6 +628,12 @@ def print_summary(settings: SyncSettings, pattern: Sequence[int], timing: TagRes
         print("  W2 output       : W2 -> CTL_LOADMOD")
     if settings.mode == MODE_TAG:
         print(f"  Tag output mode : {settings.tag_output_mode}")
+        print("  Trigger input   : T1/TI falling edge")
+        print(f"  Arm settle      : {settings.trigger_arm_settle_s:.6f} s")
+        if settings.tag_output_mode == TAG_OUTPUT_CYCLIC:
+            print("  Timing model    : T1/TI falling edge -> W2 hardware trigger with buffer rearm -> repeated FDT + SOF/ATQA/EOF")
+        else:
+            print("  Timing model    : T1/TI falling edge -> W2 hardware trigger -> buffered FDT + SOF/ATQA/EOF")
     if settings.mode == MODE_COMBINED:
         print(f"  Tag output mode : {settings.tag_output_mode}")
         print("  Trigger input   : T1/TI falling edge")
@@ -718,18 +744,25 @@ def run_tag_only(settings: SyncSettings) -> int:
     pwr = None
     try:
         ctx, aout, pwr = initialize_m2k_power_and_bias(settings)
+        prepare_w2_hardware_trigger_on_t1_falling_edge(
+            aout,
+            waveform,
+            rearm_on_trigger=(settings.tag_output_mode == TAG_OUTPUT_CYCLIC),
+        )
+        if settings.trigger_arm_settle_s > 0:
+            time.sleep(settings.trigger_arm_settle_s)
 
+        print("")
         if settings.tag_output_mode == TAG_OUTPUT_CYCLIC:
-            push_w2_pattern_cyclic(aout, waveform)
-            print("")
-            print("Tag standalone cyclic W2 output started. Press Ctrl+C to stop.")
+            print("Tag mode armed. Waiting for T1/TI falling edges to trigger repeated W2 responses. Press Ctrl+C to stop.")
             while True:
                 time.sleep(0.5)
         else:
-            push_w2_pattern_once(aout, waveform)
-            wait_for_w2_push_completion(aout, (len(waveform) / timing.sample_rate_hz) + 0.5)
+            print("Tag mode armed. Waiting for one T1/TI falling edge to trigger W2.")
+            playback_timeout_s = settings.trigger_timeout_s + (len(waveform) / timing.sample_rate_hz) + 0.5
+            wait_for_w2_push_completion(aout, playback_timeout_s)
             print("")
-            print("Tag standalone one-shot W2 output completed.")
+            print("One T1/TI-triggered W2 tag response completed.")
             return 0
     except KeyboardInterrupt:
         print("")
@@ -755,18 +788,11 @@ def run_sync_once(settings: SyncSettings) -> int:
     ctx = None
     aout = None
     pwr = None
-    reader_output = {"setup": "", "command": ""}
+    reader_output = {"command": ""}
     playback_timeout_s = settings.trigger_timeout_s + (len(waveform) / timing.sample_rate_hz) + 0.5
 
     try:
         client.open()
-        reader_output["setup"] = client.send_cmd(settings.reader_setup_command, DEFAULT_SETUP_SETTLE_DELAY_S)
-        if reader_response_indicates_error(reader_output["setup"]):
-            raise RuntimeError(
-                "RE41 rejected reader_setup_command.\n"
-                f"Raw RE41 response:\n{reader_output['setup']}"
-            )
-
         ctx, aout, pwr = initialize_m2k_power_and_bias(settings)
         iteration = 0
 
@@ -782,6 +808,8 @@ def run_sync_once(settings: SyncSettings) -> int:
                     time.sleep(settings.trigger_arm_settle_s)
 
             reader_output["command"] = client.send_cmd(settings.reader_command, settings.reader_command_delay_s)
+            print("")
+            print_reader_response("command", reader_output["command"])
             if reader_response_indicates_error(reader_output["command"]):
                 raise RuntimeError(
                     "RE41 rejected reader_command. Replace --reader-command with the real REQA syntax.\n"
@@ -800,9 +828,6 @@ def run_sync_once(settings: SyncSettings) -> int:
                     print("Reader command sent and one T1/TI-triggered W2 tag response completed with trigger rearm enabled.")
                 else:
                     print("Reader command sent and one T1/TI-triggered W2 tag response completed.")
-            if reader_output["command"]:
-                print("RE41 response:")
-                print(reader_output["command"])
 
             if not settings.loop:
                 return 0
