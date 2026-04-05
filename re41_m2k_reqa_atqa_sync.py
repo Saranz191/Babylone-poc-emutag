@@ -32,7 +32,10 @@ DEFAULT_W2_AMPLITUDE_V = 3.3
 DEFAULT_W1_BIAS_VOLTAGE_V = 1.5
 DEFAULT_VPLUS_VOLTAGE_V = 3.3
 DEFAULT_TAG_RESPONSE_HEX = "04 00"
-DEFAULT_FRAME_DELAY_FC = 1200
+ISO14443A_PICC_RESPONSE_DFT_US = 86.4
+ISO14443A_PICC_SOF_GATE_LEVELS = (1, 0)
+ISO14443A_PICC_EOF_GATE_LEVELS = (0, 0)
+DEFAULT_FRAME_DELAY_FC = round(CARRIER_FREQUENCY_HZ * (ISO14443A_PICC_RESPONSE_DFT_US * 1e-6))
 DEFAULT_TRIGGER_TIMEOUT_S = 5.0
 DEFAULT_TRIGGER_INPUT_SAMPLE_RATE_HZ = CARRIER_FREQUENCY_HZ
 DEFAULT_TRIGGER_CHUNK_SAMPLES = 256
@@ -114,6 +117,22 @@ class TagResponseTiming:
     samples_per_half_bit: int
     samples_per_subcarrier_cycle: int
 
+    @property
+    def bit_time_us(self) -> float:
+        return (self.samples_per_bit / self.sample_rate_hz) * 1e6
+
+    @property
+    def half_bit_time_us(self) -> float:
+        return (self.samples_per_half_bit / self.sample_rate_hz) * 1e6
+
+    @property
+    def subcarrier_cycles_per_half_bit(self) -> int:
+        return self.samples_per_half_bit // self.samples_per_subcarrier_cycle
+
+    @property
+    def subcarrier_cycles_per_bit(self) -> int:
+        return self.samples_per_bit // self.samples_per_subcarrier_cycle
+
 
 @dataclass
 class SyncSettings:
@@ -151,7 +170,7 @@ TAG_RESPONSE_SUBCARRIER_DIVISORS = {
 }
 
 TAG_RESPONSE_BIT_DIVISORS = {
-    106_000: 78,  # Experimentally tuned on the measured setup.
+    106_000: 128,
     212_000: 64,
     424_000: 32,
     848_000: 16,
@@ -244,14 +263,16 @@ def bits_with_odd_parity_lsb_first(data: Iterable[int]) -> List[int]:
 def manchester_gate_levels(bits: Sequence[int]) -> List[int]:
     gate_levels: List[int] = []
     for bit in bits:
+        if bit not in (0, 1):
+            raise ValueError(f"Manchester input bits must be 0 or 1, got {bit!r}")
         gate_levels.extend((1, 0) if bit else (0, 1))
     return gate_levels
 
 
 def build_tag_response_gate_levels(data_bytes: Iterable[int]) -> List[int]:
-    sof_gate_levels = [1, 0]
+    sof_gate_levels = list(ISO14443A_PICC_SOF_GATE_LEVELS)
     payload_gate_levels = manchester_gate_levels(bits_with_odd_parity_lsb_first(data_bytes))
-    eof_gate_levels = [0, 0]
+    eof_gate_levels = list(ISO14443A_PICC_EOF_GATE_LEVELS)
     return sof_gate_levels + payload_gate_levels + eof_gate_levels
 
 
@@ -280,6 +301,18 @@ def gap_samples_from_us(gap_us: float, sample_rate_hz: int) -> int:
     return round((gap_us * 1e-6) * sample_rate_hz)
 
 
+def frame_delay_samples_from_fc(frame_delay_fc: int) -> int:
+    if frame_delay_fc < 0:
+        raise ValueError("frame_delay_fc must be >= 0.")
+    return frame_delay_fc
+
+
+def oversample_levels(levels: Sequence[int], samples_per_level: int) -> List[int]:
+    if samples_per_level <= 0:
+        raise ValueError("samples_per_level must be > 0.")
+    return [level for level in levels for _ in range(samples_per_level)]
+
+
 def generate_square_subcarrier(sample_count: int, samples_per_cycle: int) -> List[int]:
     if sample_count <= 0:
         return []
@@ -289,12 +322,74 @@ def generate_square_subcarrier(sample_count: int, samples_per_cycle: int) -> Lis
     return [1 if (index % samples_per_cycle) < half_cycle else 0 for index in range(sample_count)]
 
 
+def generate_subcarrier_burst(samples_per_half_bit: int, samples_per_cycle: int) -> List[int]:
+    return generate_square_subcarrier(samples_per_half_bit, samples_per_cycle)
+
+
+def build_tag_response_gate_pattern(
+    data_bytes: Iterable[int],
+    timing: TagResponseTiming,
+    frame_delay_fc: int,
+) -> tuple[List[int], List[int], List[int]]:
+    payload_bits = bits_with_odd_parity_lsb_first(data_bytes)
+    gate_levels = list(ISO14443A_PICC_SOF_GATE_LEVELS)
+    gate_levels.extend(manchester_gate_levels(payload_bits))
+    gate_levels.extend(ISO14443A_PICC_EOF_GATE_LEVELS)
+    gate_pattern = ([0] * frame_delay_samples_from_fc(frame_delay_fc)) + oversample_levels(
+        gate_levels,
+        timing.samples_per_half_bit,
+    )
+    return payload_bits, gate_levels, gate_pattern
+
+
+def validate_tag_response_configuration(
+    timing: TagResponseTiming,
+    payload_bits: Sequence[int],
+    gate_levels: Sequence[int],
+    frame_delay_fc: int,
+) -> None:
+    if not payload_bits:
+        raise ValueError("Tag response payload must contain at least one data bit.")
+    if timing.samples_per_bit % 2 != 0:
+        raise ValueError("samples_per_bit must be even for Manchester half-bits.")
+    if timing.samples_per_bit != timing.samples_per_half_bit * 2:
+        raise ValueError("samples_per_half_bit must be exactly half of samples_per_bit.")
+    if timing.samples_per_half_bit % timing.samples_per_subcarrier_cycle != 0:
+        raise ValueError("Each Manchester half-bit must contain an integer number of subcarrier cycles.")
+    if list(gate_levels[:2]) != list(ISO14443A_PICC_SOF_GATE_LEVELS):
+        raise ValueError("ISO14443A Type A response must start with the PICC SOF gate pattern.")
+    if list(gate_levels[-2:]) != list(ISO14443A_PICC_EOF_GATE_LEVELS):
+        raise ValueError("ISO14443A Type A response must end with the PICC EOF silence pattern.")
+    if frame_delay_fc < 0:
+        raise ValueError("frame_delay_fc must be >= 0.")
+
+    if timing.requested_data_rate_hz == 106_000:
+        if timing.samples_per_bit != 128:
+            raise ValueError("106 kbps Type A responses must use 128 carrier cycles per bit.")
+        if timing.samples_per_half_bit != 64:
+            raise ValueError("106 kbps Type A responses must use 64 carrier cycles per half-bit.")
+        if timing.samples_per_subcarrier_cycle != 16:
+            raise ValueError("106 kbps Type A responses must use an fc/16 subcarrier.")
+        if timing.subcarrier_cycles_per_half_bit != 4:
+            raise ValueError("106 kbps Type A responses must contain 4 subcarrier cycles per half-bit.")
+
+
 def generate_tag_response(data_bytes: Iterable[int], data_rate_hz: int, frame_delay_fc: int, gap_us: float) -> List[int]:
     timing = resolve_tag_response_timing(data_rate_hz)
-    gate_levels = build_tag_response_gate_levels(data_bytes)
-    gate_pattern = ([0] * frame_delay_fc) + ([level for gate in gate_levels for level in [gate] * timing.samples_per_half_bit])
-    subcarrier_pattern = generate_square_subcarrier(len(gate_pattern), timing.samples_per_subcarrier_cycle)
-    waveform = [1 if gate and subcarrier else 0 for gate, subcarrier in zip(gate_pattern, subcarrier_pattern)]
+    payload_bits, gate_levels, gate_pattern = build_tag_response_gate_pattern(
+        data_bytes,
+        timing,
+        frame_delay_fc,
+    )
+    validate_tag_response_configuration(timing, payload_bits, gate_levels, frame_delay_fc)
+    waveform = [0] * frame_delay_samples_from_fc(frame_delay_fc)
+    burst = generate_subcarrier_burst(
+        timing.samples_per_half_bit,
+        timing.samples_per_subcarrier_cycle,
+    )
+    silence = [0] * timing.samples_per_half_bit
+    for gate_level in gate_levels:
+        waveform.extend(burst if gate_level else silence)
     waveform.extend([0] * gap_samples_from_us(gap_us, timing.sample_rate_hz))
     return waveform
 
@@ -369,6 +464,26 @@ def open_m2k_context():
     return ctx
 
 
+def validate_w2_sample_rate(aout) -> None:
+    try:
+        actual_sample_rate_hz = float(aout.getSampleRate(TAG_ANALOG_OUTPUT_CHANNEL))
+    except Exception:
+        return
+
+    if abs(actual_sample_rate_hz - CARRIER_FREQUENCY_HZ) < 1.0:
+        return
+
+    actual_bit_time_us = (128 / actual_sample_rate_hz) * 1e6
+    actual_half_bit_time_us = (64 / actual_sample_rate_hz) * 1e6
+    raise RuntimeError(
+        "W2 actual sample rate does not match 13.56 MHz. "
+        f"Requested {CARRIER_FREQUENCY_HZ:.0f} Hz, got {actual_sample_rate_hz:.0f} Hz. "
+        f"At that rate a 128-sample bit becomes {actual_bit_time_us:.3f} us "
+        f"and a 64-sample half-bit becomes {actual_half_bit_time_us:.3f} us, "
+        "so ISO14443A 106 kbps timing cannot be met."
+    )
+
+
 def configure_tag_analog_output(ctx, settings: SyncSettings) -> object:
     aout = ctx.getAnalogOut()
     aout.reset()
@@ -376,6 +491,7 @@ def configure_tag_analog_output(ctx, settings: SyncSettings) -> object:
     aout.setVoltage(BIAS_ANALOG_OUTPUT_CHANNEL, settings.w1_bias_voltage_v)
     aout.enableChannel(TAG_ANALOG_OUTPUT_CHANNEL, True)
     aout.setSampleRate(TAG_ANALOG_OUTPUT_CHANNEL, CARRIER_FREQUENCY_HZ)
+    validate_w2_sample_rate(aout)
     aout.setVoltage(TAG_ANALOG_OUTPUT_CHANNEL, 0.0)
     return aout
 
@@ -490,8 +606,19 @@ def validate_settings(settings: SyncSettings) -> None:
         validate_positive_float(settings.w1_bias_voltage_v, "w1_bias_voltage_v")
 
     if settings.mode in (MODE_TAG, MODE_COMBINED):
-        parse_hex_bytes(settings.tag_bytes_hex)
-        resolve_tag_response_timing(settings.data_rate_hz)
+        tag_bytes = parse_hex_bytes(settings.tag_bytes_hex)
+        timing = resolve_tag_response_timing(settings.data_rate_hz)
+        payload_bits, gate_levels, _ = build_tag_response_gate_pattern(
+            tag_bytes,
+            timing,
+            settings.frame_delay_fc,
+        )
+        validate_tag_response_configuration(
+            timing,
+            payload_bits,
+            gate_levels,
+            settings.frame_delay_fc,
+        )
         validate_positive_float(settings.w2_amplitude_v, "w2_amplitude_v")
 
     if settings.mode in (MODE_TAG, MODE_COMBINED):
@@ -621,8 +748,11 @@ def print_summary(settings: SyncSettings, pattern: Sequence[int], timing: TagRes
         print(f"  Tag bytes       : {settings.tag_bytes_hex}")
         print(f"  Data rate       : {settings.data_rate_hz:,} bps")
         print(f"  Effective rate  : {timing.effective_data_rate_hz:,.1f} bps")
+        print(f"  Bit time        : {timing.bit_time_us:.3f} us")
+        print(f"  Half-bit time   : {timing.half_bit_time_us:.3f} us")
         print(f"  Subcarrier      : {timing.subcarrier_freq_hz:,.1f} Hz (fc/{timing.subcarrier_divisor})")
-        print(f"  Frame delay     : {settings.frame_delay_fc} / fc")
+        print(f"  Subcarrier/bit  : {timing.subcarrier_cycles_per_bit} cycles ({timing.subcarrier_cycles_per_half_bit} per half-bit)")
+        print(f"  Frame delay     : {settings.frame_delay_fc} / fc ({(settings.frame_delay_fc / timing.sample_rate_hz) * 1e6:.3f} us)")
         print(f"  Tail gap        : {settings.gap_us:.3f} us")
         print(f"  Pattern samples : {len(pattern)}")
         print("  W2 output       : W2 -> CTL_LOADMOD")
