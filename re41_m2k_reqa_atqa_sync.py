@@ -727,7 +727,7 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         "--tag-output-mode",
         default=TAG_OUTPUT_CYCLIC,
         choices=(TAG_OUTPUT_ONESHOT, TAG_OUTPUT_CYCLIC),
-        help="Hardware-triggered W2 output mode. oneshot = arm one T1/TI-triggered response, cyclic = rearm the same W2 frame on every T1/TI trigger.",
+        help="T1/TI-triggered W2 output mode for tag/combined paths. oneshot = arm one T1/TI-triggered response, cyclic = rearm the same W2 frame on every T1/TI trigger.",
     )
     parser.add_argument("--trigger-timeout-s", type=float, default=DEFAULT_TRIGGER_TIMEOUT_S)
     parser.add_argument(
@@ -746,7 +746,7 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         "--trigger-arm-settle-s",
         type=float,
         default=DEFAULT_TRIGGER_ARM_SETTLE_S,
-        help="Wait time after arming the T1 trigger before sending the reader command.",
+        help="Wait time after arming the T1/TI trigger path before proceeding with tag/reader flow.",
     )
     parser.add_argument(
         "--w1-bias-voltage",
@@ -850,10 +850,12 @@ def print_summary(settings: SyncSettings, pattern: Sequence[int], timing: TagRes
             print(f"  DFT samples     : {realized_frame_delay_samples} samples on W2")
     if settings.mode == MODE_TAG:
         print(f"  Tag output mode : {settings.tag_output_mode}")
+        print("  Trigger input   : T1/TI falling edge")
+        print(f"  Arm settle      : {settings.trigger_arm_settle_s:.6f} s")
         if settings.tag_output_mode == TAG_OUTPUT_CYCLIC:
-            print("  Timing model    : direct cyclic W2 playback -> repeated FDT + SOF/ATQA/EOF")
+            print("  Timing model    : T1/TI falling edge -> W2 hardware trigger with buffer rearm -> repeated FDT + SOF/ATQA/EOF")
         else:
-            print("  Timing model    : direct one-shot W2 playback -> buffered FDT + SOF/ATQA/EOF")
+            print("  Timing model    : T1/TI falling edge -> W2 hardware trigger -> buffered FDT + SOF/ATQA/EOF")
     if settings.mode == MODE_COMBINED:
         print(f"  Tag output mode : {settings.tag_output_mode}")
         print("  Trigger input   : T1/TI falling edge")
