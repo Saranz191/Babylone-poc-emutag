@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 import time
@@ -31,6 +32,7 @@ DEFAULT_TRIGGER_ARM_SETTLE_S = 0.002
 DEFAULT_W2_AMPLITUDE_V = 3.3
 DEFAULT_W1_BIAS_VOLTAGE_V = 1.5
 DEFAULT_VPLUS_VOLTAGE_V = 3.3
+DEFAULT_W2_SAMPLE_RATE_HZ = CARRIER_FREQUENCY_HZ
 DEFAULT_TAG_RESPONSE_HEX = "04 00"
 ISO14443A_PICC_RESPONSE_DFT_US = 86.4
 ISO14443A_PICC_SOF_GATE_LEVELS = (1, 0)
@@ -154,6 +156,8 @@ class SyncSettings:
     trigger_arm_settle_s: float = DEFAULT_TRIGGER_ARM_SETTLE_S
     w1_bias_voltage_v: float = DEFAULT_W1_BIAS_VOLTAGE_V
     w2_amplitude_v: float = DEFAULT_W2_AMPLITUDE_V
+    w2_sample_rate_hz: int = DEFAULT_W2_SAMPLE_RATE_HZ
+    allow_noniso_w2_rate: bool = False
     vplus_voltage_v: float = DEFAULT_VPLUS_VOLTAGE_V
     tag_output_mode: str = TAG_OUTPUT_CYCLIC
     dry_run: bool = False
@@ -181,6 +185,11 @@ TAG_RESPONSE_BIT_DIVISORS = {
 
 
 def validate_positive_float(value: float, label: str) -> None:
+    if value <= 0:
+        raise ValueError(f"{label} must be > 0.")
+
+
+def validate_positive_int(value: int, label: str) -> None:
     if value <= 0:
         raise ValueError(f"{label} must be > 0.")
 
@@ -313,6 +322,22 @@ def oversample_levels(levels: Sequence[int], samples_per_level: int) -> List[int
     return [level for level in levels for _ in range(samples_per_level)]
 
 
+def allocate_nearest_sample_counts(level_count: int, target_samples_per_level: float) -> List[int]:
+    if level_count <= 0:
+        return []
+    if target_samples_per_level <= 0:
+        raise ValueError("target_samples_per_level must be > 0.")
+
+    counts: List[int] = []
+    error_samples = 0.0
+    for _ in range(level_count):
+        exact_samples = target_samples_per_level + error_samples
+        count = max(1, int(math.floor(exact_samples + 0.5)))
+        error_samples = exact_samples - count
+        counts.append(count)
+    return counts
+
+
 def generate_square_subcarrier(sample_count: int, samples_per_cycle: int) -> List[int]:
     if sample_count <= 0:
         return []
@@ -324,6 +349,21 @@ def generate_square_subcarrier(sample_count: int, samples_per_cycle: int) -> Lis
 
 def generate_subcarrier_burst(samples_per_half_bit: int, samples_per_cycle: int) -> List[int]:
     return generate_square_subcarrier(samples_per_half_bit, samples_per_cycle)
+
+
+def generate_fractional_square_burst(sample_count: int, cycles: int) -> List[int]:
+    if sample_count <= 0:
+        return []
+    if cycles <= 0:
+        raise ValueError("cycles must be > 0.")
+
+    phase = 0.0
+    phase_step = cycles / sample_count
+    pattern: List[int] = []
+    for _ in range(sample_count):
+        pattern.append(1 if (phase % 1.0) < 0.5 else 0)
+        phase += phase_step
+    return pattern
 
 
 def build_tag_response_gate_pattern(
@@ -374,14 +414,37 @@ def validate_tag_response_configuration(
             raise ValueError("106 kbps Type A responses must contain 4 subcarrier cycles per half-bit.")
 
 
-def generate_tag_response(data_bytes: Iterable[int], data_rate_hz: int, frame_delay_fc: int, gap_us: float) -> List[int]:
+def generate_tag_response(
+    data_bytes: Iterable[int],
+    data_rate_hz: int,
+    frame_delay_fc: int,
+    gap_us: float,
+    *,
+    output_sample_rate_hz: int | None = None,
+    allow_noniso_timing: bool = False,
+) -> List[int]:
     timing = resolve_tag_response_timing(data_rate_hz)
+    output_sample_rate_hz = timing.sample_rate_hz if output_sample_rate_hz is None else output_sample_rate_hz
     payload_bits, gate_levels, gate_pattern = build_tag_response_gate_pattern(
         data_bytes,
         timing,
         frame_delay_fc,
     )
     validate_tag_response_configuration(timing, payload_bits, gate_levels, frame_delay_fc)
+
+    if allow_noniso_timing and output_sample_rate_hz != timing.sample_rate_hz:
+        target_half_bit_samples = (timing.samples_per_half_bit / timing.sample_rate_hz) * output_sample_rate_hz
+        level_sample_counts = allocate_nearest_sample_counts(len(gate_levels), target_half_bit_samples)
+        frame_delay_samples = round((frame_delay_fc / timing.sample_rate_hz) * output_sample_rate_hz)
+        waveform = [0] * frame_delay_samples
+        for gate_level, level_sample_count in zip(gate_levels, level_sample_counts):
+            if gate_level:
+                waveform.extend(generate_fractional_square_burst(level_sample_count, cycles=4))
+            else:
+                waveform.extend([0] * level_sample_count)
+        waveform.extend([0] * gap_samples_from_us(gap_us, output_sample_rate_hz))
+        return waveform
+
     waveform = [0] * frame_delay_samples_from_fc(frame_delay_fc)
     burst = generate_subcarrier_burst(
         timing.samples_per_half_bit,
@@ -464,20 +527,23 @@ def open_m2k_context():
     return ctx
 
 
-def validate_w2_sample_rate(aout) -> None:
+def validate_w2_sample_rate(aout, settings: SyncSettings) -> None:
     try:
         actual_sample_rate_hz = float(aout.getSampleRate(TAG_ANALOG_OUTPUT_CHANNEL))
     except Exception:
         return
 
-    if abs(actual_sample_rate_hz - CARRIER_FREQUENCY_HZ) < 1.0:
+    if settings.allow_noniso_w2_rate:
+        return
+
+    if abs(actual_sample_rate_hz - settings.w2_sample_rate_hz) < 1.0:
         return
 
     actual_bit_time_us = (128 / actual_sample_rate_hz) * 1e6
     actual_half_bit_time_us = (64 / actual_sample_rate_hz) * 1e6
     raise RuntimeError(
-        "W2 actual sample rate does not match 13.56 MHz. "
-        f"Requested {CARRIER_FREQUENCY_HZ:.0f} Hz, got {actual_sample_rate_hz:.0f} Hz. "
+        "W2 actual sample rate does not match the requested ISO rate. "
+        f"Requested {settings.w2_sample_rate_hz:.0f} Hz, got {actual_sample_rate_hz:.0f} Hz. "
         f"At that rate a 128-sample bit becomes {actual_bit_time_us:.3f} us "
         f"and a 64-sample half-bit becomes {actual_half_bit_time_us:.3f} us, "
         "so ISO14443A 106 kbps timing cannot be met."
@@ -490,8 +556,8 @@ def configure_tag_analog_output(ctx, settings: SyncSettings) -> object:
     aout.enableChannel(BIAS_ANALOG_OUTPUT_CHANNEL, True)
     aout.setVoltage(BIAS_ANALOG_OUTPUT_CHANNEL, settings.w1_bias_voltage_v)
     aout.enableChannel(TAG_ANALOG_OUTPUT_CHANNEL, True)
-    aout.setSampleRate(TAG_ANALOG_OUTPUT_CHANNEL, CARRIER_FREQUENCY_HZ)
-    validate_w2_sample_rate(aout)
+    aout.setSampleRate(TAG_ANALOG_OUTPUT_CHANNEL, settings.w2_sample_rate_hz)
+    validate_w2_sample_rate(aout, settings)
     aout.setVoltage(TAG_ANALOG_OUTPUT_CHANNEL, 0.0)
     return aout
 
@@ -620,6 +686,7 @@ def validate_settings(settings: SyncSettings) -> None:
             settings.frame_delay_fc,
         )
         validate_positive_float(settings.w2_amplitude_v, "w2_amplitude_v")
+        validate_positive_int(settings.w2_sample_rate_hz, "w2_sample_rate_hz")
 
     if settings.mode in (MODE_TAG, MODE_COMBINED):
         validate_positive_float(settings.trigger_timeout_s, "trigger_timeout_s")
@@ -694,6 +761,17 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         help="High level of the W2 tag-emulation waveform in volts.",
     )
     parser.add_argument(
+        "--w2-sample-rate",
+        type=int,
+        default=DEFAULT_W2_SAMPLE_RATE_HZ,
+        help="Requested W2 AnalogOut sample rate in samples/s. Default: 13.56 MHz.",
+    )
+    parser.add_argument(
+        "--allow-noniso-w2-rate",
+        action="store_true",
+        help="Allow bench-only W2 rates that are not ISO14443A compliant.",
+    )
+    parser.add_argument(
         "--w1-voltage",
         dest="w2_amplitude",
         type=float,
@@ -725,6 +803,8 @@ def settings_from_args(args: argparse.Namespace) -> SyncSettings:
         trigger_arm_settle_s=args.trigger_arm_settle_s,
         w1_bias_voltage_v=args.w1_bias_voltage,
         w2_amplitude_v=args.w2_amplitude,
+        w2_sample_rate_hz=args.w2_sample_rate,
+        allow_noniso_w2_rate=args.allow_noniso_w2_rate,
         vplus_voltage_v=args.vplus,
         dry_run=args.dry_run,
     )
@@ -739,6 +819,7 @@ def print_summary(settings: SyncSettings, pattern: Sequence[int], timing: TagRes
     print(f"  M2K V+          : {settings.vplus_voltage_v:.3f} V")
     print(f"  W1 bias         : {settings.w1_bias_voltage_v:.3f} V")
     print(f"  W2 amplitude    : {settings.w2_amplitude_v:.3f} V")
+    print(f"  W2 sample rate  : {settings.w2_sample_rate_hz:,} samples/s")
     if settings.mode in (MODE_READER, MODE_COMBINED):
         print(f"  RE41 port       : {settings.port}")
         if settings.mode == MODE_READER:
@@ -756,14 +837,23 @@ def print_summary(settings: SyncSettings, pattern: Sequence[int], timing: TagRes
         print(f"  Tail gap        : {settings.gap_us:.3f} us")
         print(f"  Pattern samples : {len(pattern)}")
         print("  W2 output       : W2 -> CTL_LOADMOD")
+        if settings.w2_sample_rate_hz != timing.sample_rate_hz:
+            target_half_bit_samples = (timing.samples_per_half_bit / timing.sample_rate_hz) * settings.w2_sample_rate_hz
+            target_bit_samples = (timing.samples_per_bit / timing.sample_rate_hz) * settings.w2_sample_rate_hz
+            realized_frame_delay_samples = round((settings.frame_delay_fc / timing.sample_rate_hz) * settings.w2_sample_rate_hz)
+            lower_half_samples = math.floor(target_half_bit_samples)
+            upper_half_samples = math.ceil(target_half_bit_samples)
+            print("  W2 timing mode  : bench/non-ISO sample-rate override")
+            print(f"  Target bit      : {timing.bit_time_us:.3f} us using {target_bit_samples:.3f} W2 samples")
+            print(f"  Target half     : {timing.half_bit_time_us:.3f} us using {target_half_bit_samples:.3f} W2 samples")
+            print(f"  Half-bit dither : {lower_half_samples}/{upper_half_samples} samples on W2")
+            print(f"  DFT samples     : {realized_frame_delay_samples} samples on W2")
     if settings.mode == MODE_TAG:
         print(f"  Tag output mode : {settings.tag_output_mode}")
-        print("  Trigger input   : T1/TI falling edge")
-        print(f"  Arm settle      : {settings.trigger_arm_settle_s:.6f} s")
         if settings.tag_output_mode == TAG_OUTPUT_CYCLIC:
-            print("  Timing model    : T1/TI falling edge -> W2 hardware trigger with buffer rearm -> repeated FDT + SOF/ATQA/EOF")
+            print("  Timing model    : direct cyclic W2 playback -> repeated FDT + SOF/ATQA/EOF")
         else:
-            print("  Timing model    : T1/TI falling edge -> W2 hardware trigger -> buffered FDT + SOF/ATQA/EOF")
+            print("  Timing model    : direct one-shot W2 playback -> buffered FDT + SOF/ATQA/EOF")
     if settings.mode == MODE_COMBINED:
         print(f"  Tag output mode : {settings.tag_output_mode}")
         print("  Trigger input   : T1/TI falling edge")
@@ -783,6 +873,8 @@ def build_tag_pattern(settings: SyncSettings, include_frame_delay: bool) -> tupl
             data_rate_hz=settings.data_rate_hz,
             frame_delay_fc=settings.frame_delay_fc if include_frame_delay else 0,
             gap_us=settings.gap_us,
+            output_sample_rate_hz=settings.w2_sample_rate_hz,
+            allow_noniso_timing=settings.allow_noniso_w2_rate,
         )
     )
     return timing, pattern

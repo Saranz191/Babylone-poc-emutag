@@ -98,6 +98,21 @@ class Re41W2WaveformTests(unittest.TestCase):
         self.assertEqual(MODULE.DEFAULT_FRAME_DELAY_FC, 1172)
         self.assertTrue(math.isclose(actual_dft_us, 86.4, abs_tol=0.05))
 
+    def test_noniso_w2_rate_uses_nearest_timing_instead_of_128_sample_bits(self) -> None:
+        waveform = MODULE.generate_tag_response(
+            bytes([0x04, 0x00]),
+            106_000,
+            frame_delay_fc=MODULE.DEFAULT_FRAME_DELAY_FC,
+            gap_us=0.0,
+            output_sample_rate_hz=7_500_000,
+            allow_noniso_timing=True,
+        )
+        expected_dft_samples = round((MODULE.DEFAULT_FRAME_DELAY_FC / MODULE.CARRIER_FREQUENCY_HZ) * 7_500_000)
+        self.assertEqual(waveform[:expected_dft_samples], [0] * expected_dft_samples)
+        self.assertNotEqual(expected_dft_samples, MODULE.DEFAULT_FRAME_DELAY_FC)
+        target_half_samples = (64 / MODULE.CARRIER_FREQUENCY_HZ) * 7_500_000
+        self.assertTrue(math.isclose(target_half_samples, 35.39823, rel_tol=0, abs_tol=0.01))
+
 
 if __name__ == "__main__":
     unittest.main()
