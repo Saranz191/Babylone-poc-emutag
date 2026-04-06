@@ -32,7 +32,7 @@ DEFAULT_TRIGGER_ARM_SETTLE_S = 0.002
 DEFAULT_W2_AMPLITUDE_V = 3.3
 DEFAULT_W1_BIAS_VOLTAGE_V = 1.5
 DEFAULT_VPLUS_VOLTAGE_V = 3.3
-DEFAULT_W2_SAMPLE_RATE_HZ = CARRIER_FREQUENCY_HZ
+DEFAULT_W2_SAMPLE_RATE_HZ = 75_000_000
 DEFAULT_TAG_RESPONSE_HEX = "04 00"
 ISO14443A_PICC_RESPONSE_DFT_US = 86.4
 ISO14443A_PICC_SOF_GATE_LEVELS = (1, 0)
@@ -432,7 +432,9 @@ def generate_tag_response(
     )
     validate_tag_response_configuration(timing, payload_bits, gate_levels, frame_delay_fc)
 
-    if allow_noniso_timing and output_sample_rate_hz != timing.sample_rate_hz:
+    use_nearest_timing = allow_noniso_timing or (output_sample_rate_hz != timing.sample_rate_hz)
+
+    if use_nearest_timing:
         target_half_bit_samples = (timing.samples_per_half_bit / timing.sample_rate_hz) * output_sample_rate_hz
         level_sample_counts = allocate_nearest_sample_counts(len(gate_levels), target_half_bit_samples)
         frame_delay_samples = round((frame_delay_fc / timing.sample_rate_hz) * output_sample_rate_hz)
@@ -542,7 +544,7 @@ def validate_w2_sample_rate(aout, settings: SyncSettings) -> None:
     actual_bit_time_us = (128 / actual_sample_rate_hz) * 1e6
     actual_half_bit_time_us = (64 / actual_sample_rate_hz) * 1e6
     raise RuntimeError(
-        "W2 actual sample rate does not match the requested ISO rate. "
+        "W2 actual sample rate does not match the requested W2 rate. "
         f"Requested {settings.w2_sample_rate_hz:.0f} Hz, got {actual_sample_rate_hz:.0f} Hz. "
         f"At that rate a 128-sample bit becomes {actual_bit_time_us:.3f} us "
         f"and a 64-sample half-bit becomes {actual_half_bit_time_us:.3f} us, "
@@ -764,7 +766,7 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         "--w2-sample-rate",
         type=int,
         default=DEFAULT_W2_SAMPLE_RATE_HZ,
-        help="Requested W2 AnalogOut sample rate in samples/s. Default: 13.56 MHz.",
+        help="Requested W2 AnalogOut sample rate in samples/s. Default: 75 MHz on this setup.",
     )
     parser.add_argument(
         "--allow-noniso-w2-rate",

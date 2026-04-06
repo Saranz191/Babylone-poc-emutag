@@ -113,6 +113,21 @@ class Re41W2WaveformTests(unittest.TestCase):
         target_half_samples = (64 / MODULE.CARRIER_FREQUENCY_HZ) * 7_500_000
         self.assertTrue(math.isclose(target_half_samples, 35.39823, rel_tol=0, abs_tol=0.01))
 
+    def test_default_w2_rate_prefers_75mhz_bench_path(self) -> None:
+        self.assertEqual(MODULE.DEFAULT_W2_SAMPLE_RATE_HZ, 75_000_000)
+        waveform = MODULE.generate_tag_response(
+            bytes([0x04, 0x00]),
+            106_000,
+            frame_delay_fc=MODULE.DEFAULT_FRAME_DELAY_FC,
+            gap_us=0.0,
+            output_sample_rate_hz=MODULE.DEFAULT_W2_SAMPLE_RATE_HZ,
+        )
+        expected_dft_samples = round(
+            (MODULE.DEFAULT_FRAME_DELAY_FC / MODULE.CARRIER_FREQUENCY_HZ) * MODULE.DEFAULT_W2_SAMPLE_RATE_HZ
+        )
+        self.assertEqual(waveform[:expected_dft_samples], [0] * expected_dft_samples)
+        self.assertEqual(expected_dft_samples, 6482)
+
 
 if __name__ == "__main__":
     unittest.main()
