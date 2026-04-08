@@ -158,6 +158,7 @@ class SyncSettings:
     w2_amplitude_v: float = DEFAULT_W2_AMPLITUDE_V
     w2_sample_rate_hz: int = DEFAULT_W2_SAMPLE_RATE_HZ
     allow_noniso_w2_rate: bool = False
+    tag_direct_output: bool = False
     vplus_voltage_v: float = DEFAULT_VPLUS_VOLTAGE_V
     tag_output_mode: str = TAG_OUTPUT_CYCLIC
     dry_run: bool = False
@@ -774,6 +775,11 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         help="Allow bench-only W2 rates that are not ISO14443A compliant.",
     )
     parser.add_argument(
+        "--tag-direct-output",
+        action="store_true",
+        help="In mode=tag, drive W2 directly without waiting for T1/TI trigger.",
+    )
+    parser.add_argument(
         "--w1-voltage",
         dest="w2_amplitude",
         type=float,
@@ -807,6 +813,7 @@ def settings_from_args(args: argparse.Namespace) -> SyncSettings:
         w2_amplitude_v=args.w2_amplitude,
         w2_sample_rate_hz=args.w2_sample_rate,
         allow_noniso_w2_rate=args.allow_noniso_w2_rate,
+        tag_direct_output=args.tag_direct_output,
         vplus_voltage_v=args.vplus,
         dry_run=args.dry_run,
     )
@@ -852,12 +859,18 @@ def print_summary(settings: SyncSettings, pattern: Sequence[int], timing: TagRes
             print(f"  DFT samples     : {realized_frame_delay_samples} samples on W2")
     if settings.mode == MODE_TAG:
         print(f"  Tag output mode : {settings.tag_output_mode}")
-        print("  Trigger input   : T1/TI falling edge")
-        print(f"  Arm settle      : {settings.trigger_arm_settle_s:.6f} s")
-        if settings.tag_output_mode == TAG_OUTPUT_CYCLIC:
-            print("  Timing model    : T1/TI falling edge -> W2 hardware trigger with buffer rearm -> repeated FDT + SOF/ATQA/EOF")
+        if settings.tag_direct_output:
+            if settings.tag_output_mode == TAG_OUTPUT_CYCLIC:
+                print("  Timing model    : direct cyclic W2 playback -> repeated FDT + SOF/ATQA/EOF")
+            else:
+                print("  Timing model    : direct one-shot W2 playback -> buffered FDT + SOF/ATQA/EOF")
         else:
-            print("  Timing model    : T1/TI falling edge -> W2 hardware trigger -> buffered FDT + SOF/ATQA/EOF")
+            print("  Trigger input   : T1/TI falling edge")
+            print(f"  Arm settle      : {settings.trigger_arm_settle_s:.6f} s")
+            if settings.tag_output_mode == TAG_OUTPUT_CYCLIC:
+                print("  Timing model    : T1/TI falling edge -> W2 hardware trigger with buffer rearm -> repeated FDT + SOF/ATQA/EOF")
+            else:
+                print("  Timing model    : T1/TI falling edge -> W2 hardware trigger -> buffered FDT + SOF/ATQA/EOF")
     if settings.mode == MODE_COMBINED:
         print(f"  Tag output mode : {settings.tag_output_mode}")
         print("  Trigger input   : T1/TI falling edge")
@@ -970,6 +983,19 @@ def run_tag_only(settings: SyncSettings) -> int:
     pwr = None
     try:
         ctx, aout, pwr = initialize_m2k_power_and_bias(settings)
+        if settings.tag_direct_output:
+            print("")
+            if settings.tag_output_mode == TAG_OUTPUT_CYCLIC:
+                push_w2_pattern_cyclic(aout, waveform)
+                print("Tag mode started. W2 is outputting the frame continuously without T1/TI trigger. Press Ctrl+C to stop.")
+                while True:
+                    time.sleep(0.5)
+            else:
+                push_w2_pattern_once(aout, waveform)
+                wait_for_w2_push_completion(aout, (len(waveform) / settings.w2_sample_rate_hz) + 0.5)
+                print("Tag mode direct one-shot W2 output completed.")
+                return 0
+
         prepare_w2_hardware_trigger_on_t1_falling_edge(
             aout,
             waveform,
