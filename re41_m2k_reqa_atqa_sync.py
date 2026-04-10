@@ -637,12 +637,47 @@ def initialize_m2k_power_and_bias(settings: SyncSettings):
     return ctx, aout, pwr
 
 
-def configure_device2_w1_output(ctx, settings: SyncSettings) -> object:
+def initialize_device1_support_power_and_w1_bias(settings: SyncSettings):
+    ctx = open_m2k_context_for_serial(DEFAULT_M2K_DEVICE_1_SERIAL)
+    ctx.calibrateDAC()
     aout = ctx.getAnalogOut()
     aout.reset()
+    try:
+        aout.stop()
+    except Exception:
+        pass
+    aout.enableChannel(BIAS_ANALOG_OUTPUT_CHANNEL, True)
+    aout.setVoltage(BIAS_ANALOG_OUTPUT_CHANNEL, settings.w1_bias_voltage_v)
+    try:
+        aout.setVoltage(TAG_ANALOG_OUTPUT_CHANNEL, 0.0)
+    except Exception:
+        pass
+    try:
+        aout.enableChannel(TAG_ANALOG_OUTPUT_CHANNEL, False)
+    except Exception:
+        pass
+    pwr = configure_positive_power_supply(ctx, settings)
+    return ctx, aout, pwr
+
+
+def set_device2_w1_idle_high(aout, settings: SyncSettings) -> None:
+    try:
+        aout.stop()
+    except Exception:
+        pass
     aout.enableChannel(BIAS_ANALOG_OUTPUT_CHANNEL, True)
     aout.setSampleRate(BIAS_ANALOG_OUTPUT_CHANNEL, settings.w2_sample_rate_hz)
     aout.setVoltage(BIAS_ANALOG_OUTPUT_CHANNEL, settings.device2_w1_high_voltage_v)
+
+
+def configure_device2_w1_output(ctx, settings: SyncSettings) -> object:
+    aout = ctx.getAnalogOut()
+    aout.reset()
+    try:
+        aout.enableChannel(TAG_ANALOG_OUTPUT_CHANNEL, False)
+    except Exception:
+        pass
+    set_device2_w1_idle_high(aout, settings)
     return aout
 
 
@@ -940,11 +975,9 @@ def wait_for_device2_t1_falling_edge(dig, settings: SyncSettings) -> bool:
 
 
 def build_device2_w1_waveform(settings: SyncSettings) -> List[float]:
-    # W1 idles high, so start the pushed waveform from the opposite level
-    # to create an immediate visible transition at the trigger instant.
     waveform = (
-        [settings.device2_w1_low_voltage_v] * settings.device2_w1_low_samples
-        + [settings.device2_w1_high_voltage_v] * settings.device2_w1_high_samples
+        [settings.device2_w1_high_voltage_v] * settings.device2_w1_high_samples
+        + [settings.device2_w1_low_voltage_v] * settings.device2_w1_low_samples
     )
     if not waveform:
         raise ValueError("adalm_device_2 W1 waveform must not be empty.")
@@ -1330,21 +1363,20 @@ def run_tag_only_device2_worker(settings: SyncSettings, device2_w1_waveform: Seq
     try:
         ctx, aout, pwr = initialize_device2_w1_output(settings)
         dig = configure_device2_trigger_input(ctx, settings)
-        aout.setVoltage(BIAS_ANALOG_OUTPUT_CHANNEL, settings.device2_w1_high_voltage_v)
+        set_device2_w1_idle_high(aout, settings)
+        if settings.trigger_arm_settle_s > 0:
+            time.sleep(settings.trigger_arm_settle_s)
 
         print("")
         print("Tag mode armed. adalm_device_2 is holding W1 high with aout.setVoltage() and waiting for T1/TI falling edges to push repeated W1 waveforms. Press Ctrl+C to stop.")
         while True:
-            if settings.trigger_arm_settle_s > 0:
-                time.sleep(settings.trigger_arm_settle_s)
             if not wait_for_device2_t1_falling_edge(dig, settings):
-                aout.setVoltage(BIAS_ANALOG_OUTPUT_CHANNEL, settings.device2_w1_high_voltage_v)
+                set_device2_w1_idle_high(aout, settings)
                 continue
             prepare_device2_w1_push_output(aout, settings)
             push_w1_pattern_once(aout, device2_w1_waveform)
             wait_for_w1_push_completion(aout, playback_timeout_s)
-            aout.stop()
-            aout.setVoltage(BIAS_ANALOG_OUTPUT_CHANNEL, settings.device2_w1_high_voltage_v)
+            set_device2_w1_idle_high(aout, settings)
     except KeyboardInterrupt:
         print("")
         print("Stopped by user.")
@@ -1365,10 +1397,10 @@ def run_tag_only_device2(settings: SyncSettings) -> int:
     pwr1 = None
     worker = None
     try:
-        ctx1, aout1, pwr1 = initialize_m2k_power_and_bias(settings)
+        ctx1, aout1, pwr1 = initialize_device1_support_power_and_w1_bias(settings)
         worker = start_device2_worker_process(settings)
         print("")
-        print("adalm_device_1 support rails are enabled: V+ and W1 bias stay on, while adalm_device_2 runs in a subprocess worker. Press Ctrl+C to stop.")
+        print("adalm_device_1 keeps V+ and W1 bias on for the AFE supply while W2 stays disabled, and adalm_device_2 runs in a subprocess worker. Press Ctrl+C to stop.")
         while True:
             exit_code = worker.poll()
             if exit_code is not None:
