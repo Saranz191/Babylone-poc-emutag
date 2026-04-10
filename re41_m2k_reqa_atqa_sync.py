@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import math
 import os
+import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,13 +45,23 @@ DEFAULT_TRIGGER_TIMEOUT_S = 5.0
 DEFAULT_TRIGGER_INPUT_SAMPLE_RATE_HZ = CARRIER_FREQUENCY_HZ
 DEFAULT_TRIGGER_CHUNK_SAMPLES = 256
 DEFAULT_M2K_SERIAL = "1044734a420b0013fcff2a00b7e368b754"
+DEFAULT_M2K_DEVICE_1_SERIAL = DEFAULT_M2K_SERIAL
+DEFAULT_M2K_DEVICE_2_SERIAL = "1044734a420b0007f1ff2e00622768339d"
 MODE_READER = "reader"
 MODE_TAG = "tag"
 MODE_COMBINED = "combined"
 TAG_OUTPUT_ONESHOT = "oneshot"
 TAG_OUTPUT_CYCLIC = "cyclic"
+TAG_DEVICES_DEVICE_1 = "adalm_device_1"
+TAG_DEVICES_DEVICE_2 = "adalm_device_2"
+TAG_DEVICES_BOTH = "both"
+DEFAULT_DEVICE2_W1_HIGH_VOLTAGE_V = 3.3
+DEFAULT_DEVICE2_W1_LOW_VOLTAGE_V = 0.0
+DEFAULT_DEVICE2_W1_HIGH_SAMPLES = 60_000
+DEFAULT_DEVICE2_W1_LOW_SAMPLES = 60_000
 LIBM2K_VERSION = "0.9.0"
 _DLL_HANDLES = []
+_DEVICE2_CTRL_HANDLER = None
 
 
 def configure_libm2k_dll_search_path() -> List[Path]:
@@ -162,6 +175,11 @@ class SyncSettings:
     tag_direct_output: bool = False
     vplus_voltage_v: float = DEFAULT_VPLUS_VOLTAGE_V
     tag_output_mode: str = TAG_OUTPUT_CYCLIC
+    tag_devices: str = TAG_DEVICES_DEVICE_1
+    device2_w1_high_voltage_v: float = DEFAULT_DEVICE2_W1_HIGH_VOLTAGE_V
+    device2_w1_low_voltage_v: float = DEFAULT_DEVICE2_W1_LOW_VOLTAGE_V
+    device2_w1_high_samples: int = DEFAULT_DEVICE2_W1_HIGH_SAMPLES
+    device2_w1_low_samples: int = DEFAULT_DEVICE2_W1_LOW_SAMPLES
     dry_run: bool = False
 
 
@@ -194,6 +212,11 @@ def validate_positive_float(value: float, label: str) -> None:
 def validate_positive_int(value: int, label: str) -> None:
     if value <= 0:
         raise ValueError(f"{label} must be > 0.")
+
+
+def validate_nonnegative_float(value: float, label: str) -> None:
+    if value < 0:
+        raise ValueError(f"{label} must be >= 0.")
 
 
 def validate_reader_command_text(command: str) -> None:
@@ -523,14 +546,14 @@ class RE41SerialClient:
         return b"".join(chunks).decode("utf-8", errors="replace").strip()
 
 
-def open_m2k_context():
+def open_m2k_context_for_serial(preferred_serial: str):
     ensure_libm2k_available()
 
     get_contexts_info = getattr(libm2k, "getContextsInfo", None)
     if not callable(get_contexts_info):
         raise RuntimeError(
             "libm2k Python binding does not expose getContextsInfo(), so the script cannot select "
-            f"the ADALM2000 with serial {DEFAULT_M2K_SERIAL}."
+            f"the ADALM2000 with serial {preferred_serial}."
         )
 
     matching_uri = ""
@@ -540,23 +563,27 @@ def open_m2k_context():
         serial = str(getattr(info, "serial", "") or "").strip()
         if serial:
             discovered_serials.append(serial)
-        if serial.lower() == DEFAULT_M2K_SERIAL.lower():
+        if serial.lower() == preferred_serial.lower():
             matching_uri = uri
             break
 
     if not matching_uri:
         discovered_summary = ", ".join(discovered_serials) if discovered_serials else "<unknown>"
         raise RuntimeError(
-            f"Could not find ADALM2000 with serial {DEFAULT_M2K_SERIAL}. "
+            f"Could not find ADALM2000 with serial {preferred_serial}. "
             f"Discovered serials: {discovered_summary}"
         )
 
     ctx = libm2k.m2kOpen(matching_uri)
     if ctx is None:
         raise RuntimeError(
-            f"Could not open ADALM2000 with serial {DEFAULT_M2K_SERIAL} at URI {matching_uri}."
+            f"Could not open ADALM2000 with serial {preferred_serial} at URI {matching_uri}."
         )
     return ctx
+
+
+def open_m2k_context():
+    return open_m2k_context_for_serial(DEFAULT_M2K_DEVICE_1_SERIAL)
 
 
 def validate_w2_sample_rate(aout, settings: SyncSettings) -> None:
@@ -610,6 +637,33 @@ def initialize_m2k_power_and_bias(settings: SyncSettings):
     return ctx, aout, pwr
 
 
+def configure_device2_w1_output(ctx, settings: SyncSettings) -> object:
+    aout = ctx.getAnalogOut()
+    aout.reset()
+    aout.enableChannel(BIAS_ANALOG_OUTPUT_CHANNEL, True)
+    aout.setSampleRate(BIAS_ANALOG_OUTPUT_CHANNEL, settings.w2_sample_rate_hz)
+    aout.setVoltage(BIAS_ANALOG_OUTPUT_CHANNEL, settings.device2_w1_high_voltage_v)
+    return aout
+
+
+def initialize_device2_w1_output(settings: SyncSettings):
+    ctx = open_m2k_context_for_serial(DEFAULT_M2K_DEVICE_2_SERIAL)
+    ctx.calibrateDAC()
+    aout = configure_device2_w1_output(ctx, settings)
+    return ctx, aout, None
+
+
+def configure_device2_trigger_input(ctx, settings: SyncSettings):
+    dig = ctx.getDigital()
+    dig.reset()
+    dig.setSampleRateIn(settings.trigger_input_sample_rate_hz)
+    try:
+        dig.setKernelBuffersCountIn(1)
+    except Exception:
+        pass
+    return dig
+
+
 def shutdown_m2k_power_and_bias(ctx, aout, pwr) -> None:
     if aout is not None:
         try:
@@ -655,6 +709,11 @@ def push_w2_pattern_cyclic(aout, waveform: Sequence[float]) -> None:
     aout.push(TAG_ANALOG_OUTPUT_CHANNEL, list(waveform))
 
 
+def push_w1_pattern_once(aout, waveform: Sequence[float]) -> None:
+    aout.setCyclic(False)
+    aout.push(BIAS_ANALOG_OUTPUT_CHANNEL, list(waveform))
+
+
 def prepare_w2_hardware_trigger_on_t1_falling_edge(
     aout,
     waveform: Sequence[float],
@@ -690,11 +749,205 @@ def wait_for_w2_push_completion(aout, timeout_s: float) -> None:
     )
 
 
+def wait_for_w1_push_completion(aout, timeout_s: float) -> None:
+    deadline = time.perf_counter() + timeout_s
+    while time.perf_counter() < deadline:
+        if aout.isPushDone(BIAS_ANALOG_OUTPUT_CHANNEL):
+            return
+        time.sleep(0.001)
+    raise TimeoutError(
+        f"W1 did not complete playback within {timeout_s:.3f} s. "
+        "Check the T1 trigger wiring and AnalogOut output support on adalm_device_2."
+    )
+
+
+def arm_device2_t1_falling_edge_capture(dig) -> None:
+    trigger = dig.getTrigger()
+    trigger.setDigitalMode(libm2k.DIO_OR)
+    trigger.setDigitalSource(libm2k.SRC_TRIGGER_IN)
+    trigger.setDigitalExternalCondition(libm2k.FALLING_EDGE_DIGITAL)
+    trigger.setDigitalDelay(0)
+    trigger.setDigitalStreamingFlag(False)
+
+
+def start_device2_trigger_worker(dig, sample_count: int) -> tuple[threading.Thread, dict[str, object]]:
+    result: dict[str, object] = {"samples": None, "error": None}
+
+    def worker() -> None:
+        try:
+            result["samples"] = [int(sample) for sample in dig.getSamples(sample_count)]
+        except Exception as exc:  # pragma: no cover - hardware dependent
+            result["error"] = exc
+
+    worker_thread = threading.Thread(target=worker, daemon=True)
+    worker_thread.start()
+    return worker_thread, result
+
+
+def stop_device2_trigger_input(dig) -> None:
+    try:
+        dig.cancelAcquisition()
+    except Exception:
+        pass
+    try:
+        dig.stopAcquisition()
+    except Exception:
+        pass
+
+
+def install_device2_console_ctrl_handler():
+    global _DEVICE2_CTRL_HANDLER
+
+    if os.name != "nt":
+        return None
+    if _DEVICE2_CTRL_HANDLER is not None:
+        return _DEVICE2_CTRL_HANDLER
+
+    handler_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_uint)
+
+    @handler_type
+    def handler(ctrl_type: int) -> bool:
+        if ctrl_type in (0, 1):
+            fast_exit_after_keyboard_interrupt()
+            return True
+        return False
+
+    if ctypes.windll.kernel32.SetConsoleCtrlHandler(handler, True) == 0:
+        return None
+
+    _DEVICE2_CTRL_HANDLER = handler
+    return handler
+
+
+def uninstall_device2_console_ctrl_handler(handler) -> None:
+    global _DEVICE2_CTRL_HANDLER
+
+    if os.name != "nt" or handler is None:
+        return
+    try:
+        ctypes.windll.kernel32.SetConsoleCtrlHandler(handler, False)
+    except Exception:
+        pass
+    if _DEVICE2_CTRL_HANDLER is handler:
+        _DEVICE2_CTRL_HANDLER = None
+
+
+def fast_exit_after_keyboard_interrupt() -> None:
+    try:
+        sys.stdout.flush()
+    except Exception:
+        pass
+    try:
+        sys.stderr.flush()
+    except Exception:
+        pass
+    os._exit(130)
+
+
+def build_device2_worker_command(settings: SyncSettings) -> List[str]:
+    return [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--mode",
+        MODE_TAG,
+        "--tag-output-mode",
+        settings.tag_output_mode,
+        "--tag-devices",
+        TAG_DEVICES_DEVICE_2,
+        "--trigger-timeout-s",
+        str(settings.trigger_timeout_s),
+        "--trigger-input-rate",
+        str(settings.trigger_input_sample_rate_hz),
+        "--trigger-chunk-samples",
+        str(settings.trigger_chunk_samples),
+        "--trigger-arm-settle-s",
+        str(settings.trigger_arm_settle_s),
+        "--w1-high-voltage",
+        str(settings.device2_w1_high_voltage_v),
+        "--w1-low-voltage",
+        str(settings.device2_w1_low_voltage_v),
+        "--w1-high-samples",
+        str(settings.device2_w1_high_samples),
+        "--w1-low-samples",
+        str(settings.device2_w1_low_samples),
+        "--w2-sample-rate",
+        str(settings.w2_sample_rate_hz),
+        "--device2-worker",
+    ]
+
+
+def start_device2_worker_process(settings: SyncSettings) -> subprocess.Popen:
+    creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
+    return subprocess.Popen(
+        build_device2_worker_command(settings),
+        cwd=str(Path(__file__).resolve().parent),
+        creationflags=creationflags,
+    )
+
+
+def kill_process_tree(pid: int) -> None:
+    if pid <= 0:
+        return
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        return
+    try:
+        os.kill(pid, 9)
+    except OSError:
+        pass
+
+
+def wait_for_device2_t1_falling_edge(dig, settings: SyncSettings) -> bool:
+    arm_device2_t1_falling_edge_capture(dig)
+    dig.startAcquisition(settings.trigger_chunk_samples)
+    worker_thread, result = start_device2_trigger_worker(dig, settings.trigger_chunk_samples)
+    deadline = time.perf_counter() + settings.trigger_timeout_s
+    try:
+        while worker_thread.is_alive():
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                stop_device2_trigger_input(dig)
+                worker_thread.join(0.2)
+                return False
+            worker_thread.join(min(0.05, remaining))
+    except KeyboardInterrupt:
+        raise
+
+    stop_device2_trigger_input(dig)
+
+    if result["error"] is not None:
+        raise RuntimeError(f"Digital acquisition failed while waiting for T1/TI on adalm_device_2: {result['error']}")
+    return True
+
+
+def build_device2_w1_waveform(settings: SyncSettings) -> List[float]:
+    waveform = (
+        [settings.device2_w1_high_voltage_v] * settings.device2_w1_high_samples
+        + [settings.device2_w1_low_voltage_v] * settings.device2_w1_low_samples
+    )
+    if not waveform:
+        raise ValueError("adalm_device_2 W1 waveform must not be empty.")
+    if len(waveform) <= 16:
+        while len(waveform) <= 16:
+            waveform.extend(waveform)
+    remainder = len(waveform) % 4
+    if remainder:
+        waveform.extend([waveform[-1]] * (4 - remainder))
+    return waveform
+
+
 def validate_settings(settings: SyncSettings) -> None:
     if settings.mode not in (MODE_READER, MODE_TAG, MODE_COMBINED):
         raise ValueError(f"Unsupported mode {settings.mode}.")
     if settings.tag_output_mode not in (TAG_OUTPUT_ONESHOT, TAG_OUTPUT_CYCLIC):
         raise ValueError(f"Unsupported tag_output_mode {settings.tag_output_mode}.")
+    if settings.tag_devices not in (TAG_DEVICES_DEVICE_1, TAG_DEVICES_DEVICE_2, TAG_DEVICES_BOTH):
+        raise ValueError(f"Unsupported tag_devices {settings.tag_devices}.")
 
     if settings.mode in (MODE_READER, MODE_COMBINED):
         validate_reader_command_text(settings.reader_command)
@@ -730,6 +983,19 @@ def validate_settings(settings: SyncSettings) -> None:
         raise ValueError("frame_delay_fc must be >= 0.")
     if settings.gap_us < 0:
         raise ValueError("gap_us must be >= 0.")
+    if settings.tag_devices in (TAG_DEVICES_DEVICE_2, TAG_DEVICES_BOTH):
+        if settings.mode != MODE_TAG:
+            raise ValueError("adalm_device_2 control is supported only in --mode tag.")
+        if settings.tag_direct_output:
+            raise ValueError("adalm_device_2 control requires T1/TI-triggered output. Remove --tag-direct-output.")
+        if settings.tag_output_mode != TAG_OUTPUT_CYCLIC:
+            raise ValueError("adalm_device_2 control currently supports only --tag-output-mode cyclic.")
+        validate_positive_int(settings.trigger_input_sample_rate_hz, "trigger_input_sample_rate_hz")
+        validate_positive_int(settings.trigger_chunk_samples, "trigger_chunk_samples")
+        validate_positive_float(settings.device2_w1_high_voltage_v, "device2_w1_high_voltage_v")
+        validate_nonnegative_float(settings.device2_w1_low_voltage_v, "device2_w1_low_voltage_v")
+        validate_positive_int(settings.device2_w1_high_samples, "device2_w1_high_samples")
+        validate_positive_int(settings.device2_w1_low_samples, "device2_w1_low_samples")
 
 
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
@@ -761,6 +1027,12 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         choices=(TAG_OUTPUT_ONESHOT, TAG_OUTPUT_CYCLIC),
         help="T1/TI-triggered W2 output mode for tag/combined paths. oneshot = arm one T1/TI-triggered response, cyclic = rearm the same W2 frame on every T1/TI trigger.",
     )
+    parser.add_argument(
+        "--tag-devices",
+        default=TAG_DEVICES_DEVICE_1,
+        choices=(TAG_DEVICES_DEVICE_1, TAG_DEVICES_DEVICE_2, TAG_DEVICES_BOTH),
+        help="Select which ADALM2000 tag path to arm in --mode tag.",
+    )
     parser.add_argument("--trigger-timeout-s", type=float, default=DEFAULT_TRIGGER_TIMEOUT_S)
     parser.add_argument(
         "--trigger-input-rate",
@@ -785,6 +1057,30 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         type=float,
         default=DEFAULT_W1_BIAS_VOLTAGE_V,
         help="Initial DC bias level on W1 in volts.",
+    )
+    parser.add_argument(
+        "--w1-high-voltage",
+        type=float,
+        default=DEFAULT_DEVICE2_W1_HIGH_VOLTAGE_V,
+        help="adalm_device_2 W1 waveform high level in volts.",
+    )
+    parser.add_argument(
+        "--w1-low-voltage",
+        type=float,
+        default=DEFAULT_DEVICE2_W1_LOW_VOLTAGE_V,
+        help="adalm_device_2 W1 waveform low level in volts.",
+    )
+    parser.add_argument(
+        "--w1-high-samples",
+        type=int,
+        default=DEFAULT_DEVICE2_W1_HIGH_SAMPLES,
+        help="adalm_device_2 W1 waveform high duration in samples.",
+    )
+    parser.add_argument(
+        "--w1-low-samples",
+        type=int,
+        default=DEFAULT_DEVICE2_W1_LOW_SAMPLES,
+        help="adalm_device_2 W1 waveform low duration in samples.",
     )
     parser.add_argument(
         "--w2-amplitude",
@@ -816,6 +1112,7 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     )
     parser.add_argument("--vplus", type=float, default=DEFAULT_VPLUS_VOLTAGE_V)
     parser.add_argument("--dry-run", action="store_true", help="Validate configuration and print the planned flow.")
+    parser.add_argument("--device2-worker", action="store_true", help=argparse.SUPPRESS)
     return parser.parse_args(argv)
 
 
@@ -834,11 +1131,16 @@ def settings_from_args(args: argparse.Namespace) -> SyncSettings:
         frame_delay_fc=args.frame_delay_fc,
         gap_us=args.gap_us,
         tag_output_mode=args.tag_output_mode,
+        tag_devices=args.tag_devices,
         trigger_timeout_s=args.trigger_timeout_s,
         trigger_input_sample_rate_hz=args.trigger_input_rate,
         trigger_chunk_samples=args.trigger_chunk_samples,
         trigger_arm_settle_s=args.trigger_arm_settle_s,
         w1_bias_voltage_v=args.w1_bias_voltage,
+        device2_w1_high_voltage_v=args.w1_high_voltage,
+        device2_w1_low_voltage_v=args.w1_low_voltage,
+        device2_w1_high_samples=args.w1_high_samples,
+        device2_w1_low_samples=args.w1_low_samples,
         w2_amplitude_v=args.w2_amplitude,
         w2_sample_rate_hz=args.w2_sample_rate,
         allow_noniso_w2_rate=args.allow_noniso_w2_rate,
@@ -850,15 +1152,34 @@ def settings_from_args(args: argparse.Namespace) -> SyncSettings:
     return settings
 
 
-def print_summary(settings: SyncSettings, pattern: Sequence[int], timing: TagResponseTiming) -> None:
+def print_summary(
+    settings: SyncSettings,
+    pattern: Sequence[int],
+    timing: TagResponseTiming,
+    device2_w1_waveform: Sequence[float] | None = None,
+) -> None:
     print("")
     print("RE41 + ADALM2000 Control Configuration")
     print(f"  Mode            : {settings.mode}")
-    print(f"  M2K serial      : {DEFAULT_M2K_SERIAL}")
+    print(f"  Tag devices     : {settings.tag_devices}")
+    if settings.tag_devices == TAG_DEVICES_BOTH:
+        print(f"  M2K serial 1    : {DEFAULT_M2K_DEVICE_1_SERIAL}")
+        print(f"  M2K serial 2    : {DEFAULT_M2K_DEVICE_2_SERIAL}")
+    elif settings.tag_devices == TAG_DEVICES_DEVICE_2:
+        print(f"  M2K serial      : {DEFAULT_M2K_DEVICE_2_SERIAL}")
+    else:
+        print(f"  M2K serial      : {DEFAULT_M2K_DEVICE_1_SERIAL}")
     print(f"  M2K V+          : {settings.vplus_voltage_v:.3f} V")
     print(f"  W1 bias         : {settings.w1_bias_voltage_v:.3f} V")
     print(f"  W2 amplitude    : {settings.w2_amplitude_v:.3f} V")
     print(f"  W2 sample rate  : {settings.w2_sample_rate_hz:,} samples/s")
+    if device2_w1_waveform is not None:
+        print(f"  Device2 W1 idle : {settings.device2_w1_high_voltage_v:.3f} V")
+        print(
+            f"  Device2 W1 wave : {settings.device2_w1_high_voltage_v:.3f} V x {settings.device2_w1_high_samples} samples, "
+            f"{settings.device2_w1_low_voltage_v:.3f} V x {settings.device2_w1_low_samples} samples"
+        )
+        print(f"  Device2 W1 size : {len(device2_w1_waveform)} samples")
     if settings.mode in (MODE_READER, MODE_COMBINED):
         print(f"  RE41 port       : {settings.port}")
         if settings.mode == MODE_READER:
@@ -933,6 +1254,165 @@ def build_tag_waveform(settings: SyncSettings, include_frame_delay: bool) -> tup
     return timing, pattern, waveform
 
 
+def run_tag_only_device1(settings: SyncSettings, timing: TagResponseTiming, waveform: Sequence[float]) -> int:
+    ctx = None
+    aout = None
+    pwr = None
+    try:
+        ctx, aout, pwr = initialize_m2k_power_and_bias(settings)
+        if settings.tag_direct_output:
+            print("")
+            if settings.tag_output_mode == TAG_OUTPUT_CYCLIC:
+                push_w2_pattern_cyclic(aout, waveform)
+                print("Tag mode started. W2 is outputting the frame continuously without T1/TI trigger. Press Ctrl+C to stop.")
+                while True:
+                    time.sleep(0.5)
+            else:
+                push_w2_pattern_once(aout, waveform)
+                wait_for_w2_push_completion(aout, (len(waveform) / settings.w2_sample_rate_hz) + 0.5)
+                print("Tag mode direct one-shot W2 output completed.")
+                return 0
+
+        prepare_w2_hardware_trigger_on_t1_falling_edge(
+            aout,
+            waveform,
+            rearm_on_trigger=(settings.tag_output_mode == TAG_OUTPUT_CYCLIC),
+        )
+        if settings.trigger_arm_settle_s > 0:
+            time.sleep(settings.trigger_arm_settle_s)
+
+        print("")
+        if settings.tag_output_mode == TAG_OUTPUT_CYCLIC:
+            print("Tag mode armed. Waiting for T1/TI falling edges to trigger repeated W2 responses. Press Ctrl+C to stop.")
+            while True:
+                time.sleep(0.5)
+        else:
+            print("Tag mode armed. Waiting for one T1/TI falling edge to trigger W2.")
+            playback_timeout_s = settings.trigger_timeout_s + (len(waveform) / timing.sample_rate_hz) + 0.5
+            wait_for_w2_push_completion(aout, playback_timeout_s)
+            print("")
+            print("One T1/TI-triggered W2 tag response completed.")
+            return 0
+    except KeyboardInterrupt:
+        print("")
+        print("Stopped by user.")
+        return 0
+    except Exception as exc:
+        print(f"Error: {exc}")
+        return 1
+    finally:
+        shutdown_m2k_power_and_bias(ctx, aout, pwr)
+
+
+def run_tag_only_device2_worker(settings: SyncSettings, device2_w1_waveform: Sequence[float]) -> int:
+    ctx = None
+    aout = None
+    dig = None
+    pwr = None
+    ctrl_handler = install_device2_console_ctrl_handler()
+    playback_timeout_s = (len(device2_w1_waveform) / settings.w2_sample_rate_hz) + 0.5
+    try:
+        ctx, aout, pwr = initialize_device2_w1_output(settings)
+        dig = configure_device2_trigger_input(ctx, settings)
+        aout.setVoltage(BIAS_ANALOG_OUTPUT_CHANNEL, settings.device2_w1_high_voltage_v)
+
+        print("")
+        print("Tag mode armed. adalm_device_2 is holding W1 high with aout.setVoltage() and waiting for T1/TI falling edges to push repeated W1 waveforms. Press Ctrl+C to stop.")
+        while True:
+            if settings.trigger_arm_settle_s > 0:
+                time.sleep(settings.trigger_arm_settle_s)
+            if not wait_for_device2_t1_falling_edge(dig, settings):
+                aout.setVoltage(BIAS_ANALOG_OUTPUT_CHANNEL, settings.device2_w1_high_voltage_v)
+                continue
+            push_w1_pattern_once(aout, device2_w1_waveform)
+            wait_for_w1_push_completion(aout, playback_timeout_s)
+            aout.stop()
+            aout.setVoltage(BIAS_ANALOG_OUTPUT_CHANNEL, settings.device2_w1_high_voltage_v)
+    except KeyboardInterrupt:
+        print("")
+        print("Stopped by user.")
+        fast_exit_after_keyboard_interrupt()
+    except Exception as exc:
+        print(f"Error: {exc}")
+        return 1
+    finally:
+        uninstall_device2_console_ctrl_handler(ctrl_handler)
+        if dig is not None:
+            stop_device2_trigger_input(dig)
+        shutdown_m2k_power_and_bias(ctx, aout, pwr)
+
+
+def run_tag_only_device2(settings: SyncSettings) -> int:
+    worker = None
+    try:
+        worker = start_device2_worker_process(settings)
+        print("")
+        print("Spawned adalm_device_2 worker subprocess. Press Ctrl+C to stop the whole process tree immediately.")
+        while True:
+            exit_code = worker.poll()
+            if exit_code is not None:
+                if exit_code == 0:
+                    return 0
+                raise RuntimeError(f"adalm_device_2 worker exited unexpectedly with code {exit_code}.")
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print("")
+        print("Stopped by user.")
+        if worker is not None and worker.poll() is None:
+            kill_process_tree(worker.pid)
+        fast_exit_after_keyboard_interrupt()
+    except Exception as exc:
+        print(f"Error: {exc}")
+        if worker is not None and worker.poll() is None:
+            kill_process_tree(worker.pid)
+        return 1
+    finally:
+        if worker is not None and worker.poll() is None:
+            kill_process_tree(worker.pid)
+
+
+def run_tag_only_both_devices(settings: SyncSettings, waveform: Sequence[float]) -> int:
+    ctx1 = None
+    aout1 = None
+    pwr1 = None
+    worker = None
+    try:
+        ctx1, aout1, pwr1 = initialize_m2k_power_and_bias(settings)
+        worker = start_device2_worker_process(settings)
+        prepare_w2_hardware_trigger_on_t1_falling_edge(
+            aout1,
+            waveform,
+            rearm_on_trigger=True,
+        )
+        if settings.trigger_arm_settle_s > 0:
+            time.sleep(settings.trigger_arm_settle_s)
+
+        print("")
+        print("Tag mode armed. adalm_device_1/W2 stays on the original hardware-trigger path, and adalm_device_2/W1 runs in a subprocess worker. Press Ctrl+C to stop the whole process tree immediately.")
+        while True:
+            exit_code = worker.poll()
+            if exit_code is not None:
+                if exit_code == 0:
+                    return 0
+                raise RuntimeError(f"adalm_device_2 worker exited unexpectedly with code {exit_code}.")
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print("")
+        print("Stopped by user.")
+        if worker is not None and worker.poll() is None:
+            kill_process_tree(worker.pid)
+        fast_exit_after_keyboard_interrupt()
+    except Exception as exc:
+        print(f"Error: {exc}")
+        if worker is not None and worker.poll() is None:
+            kill_process_tree(worker.pid)
+        return 1
+    finally:
+        if worker is not None and worker.poll() is None:
+            kill_process_tree(worker.pid)
+        shutdown_m2k_power_and_bias(ctx1, aout1, pwr1)
+
+
 def run_reader_only(settings: SyncSettings) -> int:
     print("")
     print("Reader standalone mode")
@@ -1001,60 +1481,18 @@ def run_reader_only(settings: SyncSettings) -> int:
 
 def run_tag_only(settings: SyncSettings) -> int:
     timing, pattern, waveform = build_tag_waveform(settings, include_frame_delay=True)
-    print_summary(settings, pattern, timing)
+    device2_w1_waveform = build_device2_w1_waveform(settings) if settings.tag_devices in (TAG_DEVICES_DEVICE_2, TAG_DEVICES_BOTH) else None
+    print_summary(settings, pattern, timing, device2_w1_waveform=device2_w1_waveform)
 
     if settings.dry_run:
         print("")
         print("Dry run completed successfully.")
         return 0
-
-    ctx = None
-    aout = None
-    pwr = None
-    try:
-        ctx, aout, pwr = initialize_m2k_power_and_bias(settings)
-        if settings.tag_direct_output:
-            print("")
-            if settings.tag_output_mode == TAG_OUTPUT_CYCLIC:
-                push_w2_pattern_cyclic(aout, waveform)
-                print("Tag mode started. W2 is outputting the frame continuously without T1/TI trigger. Press Ctrl+C to stop.")
-                while True:
-                    time.sleep(0.5)
-            else:
-                push_w2_pattern_once(aout, waveform)
-                wait_for_w2_push_completion(aout, (len(waveform) / settings.w2_sample_rate_hz) + 0.5)
-                print("Tag mode direct one-shot W2 output completed.")
-                return 0
-
-        prepare_w2_hardware_trigger_on_t1_falling_edge(
-            aout,
-            waveform,
-            rearm_on_trigger=(settings.tag_output_mode == TAG_OUTPUT_CYCLIC),
-        )
-        if settings.trigger_arm_settle_s > 0:
-            time.sleep(settings.trigger_arm_settle_s)
-
-        print("")
-        if settings.tag_output_mode == TAG_OUTPUT_CYCLIC:
-            print("Tag mode armed. Waiting for T1/TI falling edges to trigger repeated W2 responses. Press Ctrl+C to stop.")
-            while True:
-                time.sleep(0.5)
-        else:
-            print("Tag mode armed. Waiting for one T1/TI falling edge to trigger W2.")
-            playback_timeout_s = settings.trigger_timeout_s + (len(waveform) / timing.sample_rate_hz) + 0.5
-            wait_for_w2_push_completion(aout, playback_timeout_s)
-            print("")
-            print("One T1/TI-triggered W2 tag response completed.")
-            return 0
-    except KeyboardInterrupt:
-        print("")
-        print("Stopped by user.")
-        return 0
-    except Exception as exc:
-        print(f"Error: {exc}")
-        return 1
-    finally:
-        shutdown_m2k_power_and_bias(ctx, aout, pwr)
+    if settings.tag_devices == TAG_DEVICES_DEVICE_1:
+        return run_tag_only_device1(settings, timing, waveform)
+    if settings.tag_devices == TAG_DEVICES_DEVICE_2:
+        return run_tag_only_device2(settings)
+    return run_tag_only_both_devices(settings, waveform)
 
 
 def run_sync_once(settings: SyncSettings) -> int:
@@ -1134,6 +1572,9 @@ def main(argv: Sequence[str]) -> int:
     except ValueError as exc:
         print(f"Error: {exc}")
         return 1
+    if getattr(args, "device2_worker", False):
+        device2_w1_waveform = build_device2_w1_waveform(settings)
+        return run_tag_only_device2_worker(settings, device2_w1_waveform)
     if settings.mode == MODE_READER:
         return run_reader_only(settings)
     if settings.mode == MODE_TAG:
