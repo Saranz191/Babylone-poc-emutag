@@ -714,6 +714,20 @@ def push_w1_pattern_once(aout, waveform: Sequence[float]) -> None:
     aout.push(BIAS_ANALOG_OUTPUT_CHANNEL, list(waveform))
 
 
+def prepare_device2_w1_push_output(aout, settings: SyncSettings) -> None:
+    try:
+        aout.stop()
+    except Exception:
+        pass
+    aout.enableChannel(BIAS_ANALOG_OUTPUT_CHANNEL, True)
+    aout.setSampleRate(BIAS_ANALOG_OUTPUT_CHANNEL, settings.w2_sample_rate_hz)
+    try:
+        aout.setBufferRearmOnTrigger(False)
+    except Exception:
+        pass
+    aout.setCyclic(False)
+
+
 def prepare_w2_hardware_trigger_on_t1_falling_edge(
     aout,
     waveform: Sequence[float],
@@ -926,9 +940,11 @@ def wait_for_device2_t1_falling_edge(dig, settings: SyncSettings) -> bool:
 
 
 def build_device2_w1_waveform(settings: SyncSettings) -> List[float]:
+    # W1 idles high, so start the pushed waveform from the opposite level
+    # to create an immediate visible transition at the trigger instant.
     waveform = (
-        [settings.device2_w1_high_voltage_v] * settings.device2_w1_high_samples
-        + [settings.device2_w1_low_voltage_v] * settings.device2_w1_low_samples
+        [settings.device2_w1_low_voltage_v] * settings.device2_w1_low_samples
+        + [settings.device2_w1_high_voltage_v] * settings.device2_w1_high_samples
     )
     if not waveform:
         raise ValueError("adalm_device_2 W1 waveform must not be empty.")
@@ -1324,6 +1340,7 @@ def run_tag_only_device2_worker(settings: SyncSettings, device2_w1_waveform: Seq
             if not wait_for_device2_t1_falling_edge(dig, settings):
                 aout.setVoltage(BIAS_ANALOG_OUTPUT_CHANNEL, settings.device2_w1_high_voltage_v)
                 continue
+            prepare_device2_w1_push_output(aout, settings)
             push_w1_pattern_once(aout, device2_w1_waveform)
             wait_for_w1_push_completion(aout, playback_timeout_s)
             aout.stop()
@@ -1343,11 +1360,15 @@ def run_tag_only_device2_worker(settings: SyncSettings, device2_w1_waveform: Seq
 
 
 def run_tag_only_device2(settings: SyncSettings) -> int:
+    ctx1 = None
+    aout1 = None
+    pwr1 = None
     worker = None
     try:
+        ctx1, aout1, pwr1 = initialize_m2k_power_and_bias(settings)
         worker = start_device2_worker_process(settings)
         print("")
-        print("Spawned adalm_device_2 worker subprocess. Press Ctrl+C to stop the whole process tree immediately.")
+        print("adalm_device_1 support rails are enabled: V+ and W1 bias stay on, while adalm_device_2 runs in a subprocess worker. Press Ctrl+C to stop.")
         while True:
             exit_code = worker.poll()
             if exit_code is not None:
@@ -1360,7 +1381,7 @@ def run_tag_only_device2(settings: SyncSettings) -> int:
         print("Stopped by user.")
         if worker is not None and worker.poll() is None:
             kill_process_tree(worker.pid)
-        fast_exit_after_keyboard_interrupt()
+        return 0
     except Exception as exc:
         print(f"Error: {exc}")
         if worker is not None and worker.poll() is None:
@@ -1369,6 +1390,7 @@ def run_tag_only_device2(settings: SyncSettings) -> int:
     finally:
         if worker is not None and worker.poll() is None:
             kill_process_tree(worker.pid)
+        shutdown_m2k_power_and_bias(ctx1, aout1, pwr1)
 
 
 def run_tag_only_both_devices(settings: SyncSettings, waveform: Sequence[float]) -> int:
@@ -1401,7 +1423,7 @@ def run_tag_only_both_devices(settings: SyncSettings, waveform: Sequence[float])
         print("Stopped by user.")
         if worker is not None and worker.poll() is None:
             kill_process_tree(worker.pid)
-        fast_exit_after_keyboard_interrupt()
+        return 0
     except Exception as exc:
         print(f"Error: {exc}")
         if worker is not None and worker.poll() is None:
