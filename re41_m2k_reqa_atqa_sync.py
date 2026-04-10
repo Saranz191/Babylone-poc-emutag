@@ -36,6 +36,8 @@ DEFAULT_W2_AMPLITUDE_V = 3.3
 DEFAULT_W1_BIAS_VOLTAGE_V = 1.5
 DEFAULT_VPLUS_VOLTAGE_V = 3.3
 DEFAULT_W2_SAMPLE_RATE_HZ = 75_000_000
+DEFAULT_DEVICE2_W1_IDLE_VOLTAGE_V = 3.3
+DEVICE2_W1_IDLE_PAD_SAMPLES = 4
 DEFAULT_TAG_RESPONSE_HEX = "04 00"
 ISO14443A_PICC_RESPONSE_DFT_US = 86.4
 ISO14443A_PICC_SOF_GATE_LEVELS = (1, 0)
@@ -667,7 +669,7 @@ def set_device2_w1_idle_high(aout, settings: SyncSettings) -> None:
         pass
     aout.enableChannel(BIAS_ANALOG_OUTPUT_CHANNEL, True)
     aout.setSampleRate(BIAS_ANALOG_OUTPUT_CHANNEL, settings.w2_sample_rate_hz)
-    aout.setVoltage(BIAS_ANALOG_OUTPUT_CHANNEL, settings.device2_w1_high_voltage_v)
+    aout.setVoltage(BIAS_ANALOG_OUTPUT_CHANNEL, DEFAULT_DEVICE2_W1_IDLE_VOLTAGE_V)
 
 
 def configure_device2_w1_output(ctx, settings: SyncSettings) -> object:
@@ -683,7 +685,9 @@ def configure_device2_w1_output(ctx, settings: SyncSettings) -> object:
 
 def initialize_device2_w1_output(settings: SyncSettings):
     ctx = open_m2k_context_for_serial(DEFAULT_M2K_DEVICE_2_SERIAL)
-    ctx.calibrateDAC()
+    # Avoid runtime DAC calibration on device2 while it is already wired into the
+    # tag path. In bench testing that occasionally left W1 stuck away from the
+    # intended 3.3 V idle level until Scopy recalibrated/reinitialized the board.
     aout = configure_device2_w1_output(ctx, settings)
     return ctx, aout, None
 
@@ -783,6 +787,36 @@ def prepare_w2_hardware_trigger_on_t1_falling_edge(
         raise RuntimeError(
             "Failed to prepare W2 hardware trigger on T1/TI. "
             "This path needs libm2k/firmware support for AnalogOut hardware triggering."
+        ) from exc
+
+
+def prepare_w1_hardware_trigger_on_t1_falling_edge(
+    aout,
+    waveform: Sequence[float],
+    *,
+    sample_rate_hz: int,
+    rearm_on_trigger: bool,
+) -> None:
+    armed_waveform = list(waveform)
+    idle_pad = [DEFAULT_DEVICE2_W1_IDLE_VOLTAGE_V] * DEVICE2_W1_IDLE_PAD_SAMPLES
+    # Keep the armed DAC state and the post-playback state parked high.
+    armed_waveform = idle_pad + armed_waveform + idle_pad
+    try:
+        trigger = aout.getTrigger()
+        aout.enableChannel(BIAS_ANALOG_OUTPUT_CHANNEL, True)
+        aout.setSampleRate(BIAS_ANALOG_OUTPUT_CHANNEL, sample_rate_hz)
+        aout.setBufferRearmOnTrigger(rearm_on_trigger)
+        aout.setCyclic(rearm_on_trigger)
+        aout.setVoltage(BIAS_ANALOG_OUTPUT_CHANNEL, DEFAULT_DEVICE2_W1_IDLE_VOLTAGE_V)
+        trigger.setAnalogOutTriggerSource(libm2k.TRIGGER_TI)
+        trigger.setAnalogOutTriggerCondition(libm2k.FALLING_EDGE_OUT)
+        trigger.setAnalogOutTriggerStatus(libm2k.DISABLED)
+        aout.push(BIAS_ANALOG_OUTPUT_CHANNEL, armed_waveform)
+        trigger.setAnalogOutTriggerStatus(libm2k.START)
+    except Exception as exc:  # pragma: no cover - hardware dependent
+        raise RuntimeError(
+            "Failed to prepare W1 hardware trigger on T1/TI. "
+            "This path needs libm2k/firmware support for AnalogOut hardware triggering on adalm_device_2."
         ) from exc
 
 
@@ -1223,7 +1257,7 @@ def print_summary(
     print(f"  W2 amplitude    : {settings.w2_amplitude_v:.3f} V")
     print(f"  W2 sample rate  : {settings.w2_sample_rate_hz:,} samples/s")
     if device2_w1_waveform is not None:
-        print(f"  Device2 W1 idle : {settings.device2_w1_high_voltage_v:.3f} V")
+        print(f"  Device2 W1 idle : {DEFAULT_DEVICE2_W1_IDLE_VOLTAGE_V:.3f} V")
         print(
             f"  Device2 W1 wave : {settings.device2_w1_high_voltage_v:.3f} V x {settings.device2_w1_high_samples} samples, "
             f"{settings.device2_w1_low_voltage_v:.3f} V x {settings.device2_w1_low_samples} samples"
@@ -1356,27 +1390,31 @@ def run_tag_only_device1(settings: SyncSettings, timing: TagResponseTiming, wave
 def run_tag_only_device2_worker(settings: SyncSettings, device2_w1_waveform: Sequence[float]) -> int:
     ctx = None
     aout = None
-    dig = None
     pwr = None
     ctrl_handler = install_device2_console_ctrl_handler()
-    playback_timeout_s = (len(device2_w1_waveform) / settings.w2_sample_rate_hz) + 0.5
     try:
         ctx, aout, pwr = initialize_device2_w1_output(settings)
-        dig = configure_device2_trigger_input(ctx, settings)
-        set_device2_w1_idle_high(aout, settings)
+        prepare_w1_hardware_trigger_on_t1_falling_edge(
+            aout,
+            device2_w1_waveform,
+            sample_rate_hz=settings.w2_sample_rate_hz,
+            rearm_on_trigger=(settings.tag_output_mode == TAG_OUTPUT_CYCLIC),
+        )
         if settings.trigger_arm_settle_s > 0:
             time.sleep(settings.trigger_arm_settle_s)
 
         print("")
-        print("Tag mode armed. adalm_device_2 is holding W1 high with aout.setVoltage() and waiting for T1/TI falling edges to push repeated W1 waveforms. Press Ctrl+C to stop.")
-        while True:
-            if not wait_for_device2_t1_falling_edge(dig, settings):
-                set_device2_w1_idle_high(aout, settings)
-                continue
-            prepare_device2_w1_push_output(aout, settings)
-            push_w1_pattern_once(aout, device2_w1_waveform)
-            wait_for_w1_push_completion(aout, playback_timeout_s)
-            set_device2_w1_idle_high(aout, settings)
+        if settings.tag_output_mode == TAG_OUTPUT_CYCLIC:
+            print("Tag mode armed. adalm_device_2/W1 is holding idle high and waiting for T1/TI falling edges to trigger repeated hardware-triggered W1 waveforms. Press Ctrl+C to stop.")
+            while True:
+                time.sleep(0.5)
+
+        print("Tag mode armed. Waiting for one T1/TI falling edge to trigger W1.")
+        playback_timeout_s = settings.trigger_timeout_s + (len(device2_w1_waveform) / settings.w2_sample_rate_hz) + 0.5
+        wait_for_w1_push_completion(aout, playback_timeout_s)
+        print("")
+        print("One T1/TI-triggered W1 tag response completed.")
+        return 0
     except KeyboardInterrupt:
         print("")
         print("Stopped by user.")
@@ -1386,8 +1424,6 @@ def run_tag_only_device2_worker(settings: SyncSettings, device2_w1_waveform: Seq
         return 1
     finally:
         uninstall_device2_console_ctrl_handler(ctrl_handler)
-        if dig is not None:
-            stop_device2_trigger_input(dig)
         shutdown_m2k_power_and_bias(ctx, aout, pwr)
 
 
@@ -1400,7 +1436,7 @@ def run_tag_only_device2(settings: SyncSettings) -> int:
         ctx1, aout1, pwr1 = initialize_device1_support_power_and_w1_bias(settings)
         worker = start_device2_worker_process(settings)
         print("")
-        print("adalm_device_1 keeps V+ and W1 bias on for the AFE supply while W2 stays disabled, and adalm_device_2 runs in a subprocess worker. Press Ctrl+C to stop.")
+        print("adalm_device_1 keeps V+ and W1 bias on for the AFE supply while W2 stays disabled, and adalm_device_2/W1 runs on a hardware-trigger path inside a subprocess worker. Press Ctrl+C to stop.")
         while True:
             exit_code = worker.poll()
             if exit_code is not None:
@@ -1442,7 +1478,7 @@ def run_tag_only_both_devices(settings: SyncSettings, waveform: Sequence[float])
             time.sleep(settings.trigger_arm_settle_s)
 
         print("")
-        print("Tag mode armed. adalm_device_1/W2 stays on the original hardware-trigger path, and adalm_device_2/W1 runs in a subprocess worker. Press Ctrl+C to stop the whole process tree immediately.")
+        print("Tag mode armed. adalm_device_1/W2 stays on the original hardware-trigger path, and adalm_device_2/W1 is armed on a matching hardware-trigger path inside a subprocess worker. Press Ctrl+C to stop the whole process tree immediately.")
         while True:
             exit_code = worker.poll()
             if exit_code is not None:
