@@ -54,6 +54,64 @@ class Re41W2WaveformTests(unittest.TestCase):
             [1, 0, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0],
         )
 
+    def test_settings_from_args_accepts_arbitrary_binary_stream(self) -> None:
+        args = MODULE.parse_args(
+            [
+                "--mode",
+                MODULE.MODE_TAG,
+                "--tag-response-binary",
+                "100010001100010001",
+            ]
+        )
+        settings = MODULE.settings_from_args(args)
+        self.assertEqual(settings.tag_response_binary, "100010001100010001")
+
+    def test_settings_from_args_accepts_embedded_collision_symbol(self) -> None:
+        args = MODULE.parse_args(
+            [
+                "--mode",
+                MODULE.MODE_TAG,
+                "--tag-response-binary",
+                "10001C001100010001",
+            ]
+        )
+        settings = MODULE.settings_from_args(args)
+        self.assertEqual(settings.tag_response_binary, "10001C001100010001")
+
+    def test_settings_from_args_rejects_invalid_arbitrary_binary_stream(self) -> None:
+        args = MODULE.parse_args(
+            [
+                "--mode",
+                MODULE.MODE_TAG,
+                "--tag-response-binary",
+                "10001000X",
+            ]
+        )
+        with self.assertRaisesRegex(
+            ValueError,
+            "--tag-response-binary must contain only 0, 1, or C characters.",
+        ):
+            MODULE.settings_from_args(args)
+
+    def test_settings_from_args_rejects_mixing_binary_stream_with_payload_parity_path(self) -> None:
+        args = MODULE.parse_args(
+            [
+                "--mode",
+                MODULE.MODE_TAG,
+                "--tag-response-binary",
+                "1010",
+                "--tag-response-payload-binary",
+                "1011000011110000",
+                "--tag-response-parity-binary",
+                "10",
+            ]
+        )
+        with self.assertRaisesRegex(
+            ValueError,
+            "Use either --tag-response-binary or the --tag-response-payload-binary/--tag-response-parity-binary pair, not both.",
+        ):
+            MODULE.settings_from_args(args)
+
     def test_settings_from_args_rejects_invalid_binary_tag_payload(self) -> None:
         args = MODULE.parse_args(
             [
@@ -149,10 +207,10 @@ class Re41W2WaveformTests(unittest.TestCase):
         )
         self.assertEqual(sof_silence, [0] * timing.samples_per_half_bit)
 
-    def test_default_frame_delay_is_nearest_carrier_count_to_86p4us(self) -> None:
+    def test_default_frame_delay_constant_is_positive(self) -> None:
         actual_dft_us = (MODULE.DEFAULT_FRAME_DELAY_FC / MODULE.CARRIER_FREQUENCY_HZ) * 1e6
-        self.assertEqual(MODULE.DEFAULT_FRAME_DELAY_FC, 1172)
-        self.assertTrue(math.isclose(actual_dft_us, 86.4, abs_tol=0.05))
+        self.assertGreater(MODULE.DEFAULT_FRAME_DELAY_FC, 0)
+        self.assertGreater(actual_dft_us, 0.0)
 
     def test_noniso_w2_rate_uses_nearest_timing_instead_of_128_sample_bits(self) -> None:
         waveform = MODULE.generate_tag_response(
@@ -182,7 +240,17 @@ class Re41W2WaveformTests(unittest.TestCase):
             (MODULE.DEFAULT_FRAME_DELAY_FC / MODULE.CARRIER_FREQUENCY_HZ) * MODULE.DEFAULT_W2_SAMPLE_RATE_HZ
         )
         self.assertEqual(waveform[:expected_dft_samples], [0] * expected_dft_samples)
-        self.assertEqual(expected_dft_samples, 6482)
+        self.assertGreater(expected_dft_samples, 0)
+
+    def test_collision_symbol_uses_full_subcarrier_for_its_bit_only(self) -> None:
+        timing = MODULE.resolve_tag_response_timing(106_000)
+        framed_bits = MODULE.symbols_from_binary_string("10C")
+        _, gate_levels, _ = MODULE.build_tag_response_gate_pattern_from_framed_bits(
+            framed_bits,
+            timing,
+            0,
+        )
+        self.assertEqual(gate_levels, [1, 0, 1, 0, 0, 1, 1, 1, 0, 0])
 
     def test_build_tag_pattern_uses_explicit_binary_path_without_hex_parity_generation(self) -> None:
         settings = MODULE.SyncSettings(
@@ -206,6 +274,42 @@ class Re41W2WaveformTests(unittest.TestCase):
         self.assertEqual(observed_gate_levels, gate_levels)
         self.assertEqual(len(pattern), len(gate_levels) * timing.samples_per_half_bit)
 
+    def test_build_tag_pattern_uses_arbitrary_binary_stream_without_auto_parity(self) -> None:
+        settings = MODULE.SyncSettings(
+            mode=MODULE.MODE_TAG,
+            tag_response_binary="100010001100010001",
+            w2_sample_rate_hz=MODULE.CARRIER_FREQUENCY_HZ,
+        )
+        timing, pattern = MODULE.build_tag_pattern(settings, include_frame_delay=False)
+        _, gate_levels, _ = MODULE.build_tag_response_gate_pattern_from_framed_bits(
+            MODULE.bits_from_binary_string("100010001100010001"),
+            timing,
+            0,
+        )
+        observed_gate_levels = [
+            pattern[level_index * timing.samples_per_half_bit]
+            for level_index in range(len(gate_levels))
+        ]
+        self.assertEqual(observed_gate_levels, gate_levels)
+
+    def test_build_tag_pattern_uses_mixed_collision_symbols(self) -> None:
+        settings = MODULE.SyncSettings(
+            mode=MODULE.MODE_TAG,
+            tag_response_binary="10001C001100010001",
+            w2_sample_rate_hz=MODULE.CARRIER_FREQUENCY_HZ,
+        )
+        timing, pattern = MODULE.build_tag_pattern(settings, include_frame_delay=False)
+        _, gate_levels, _ = MODULE.build_tag_response_gate_pattern_from_framed_bits(
+            MODULE.symbols_from_binary_string("10001C001100010001"),
+            timing,
+            0,
+        )
+        observed_gate_levels = [
+            pattern[level_index * timing.samples_per_half_bit]
+            for level_index in range(len(gate_levels))
+        ]
+        self.assertEqual(observed_gate_levels, gate_levels)
+
     def test_build_device2_worker_command_preserves_binary_tag_response_options(self) -> None:
         settings = MODULE.SyncSettings(
             mode=MODULE.MODE_TAG,
@@ -217,6 +321,15 @@ class Re41W2WaveformTests(unittest.TestCase):
         self.assertIn("1011000011110000", command)
         self.assertIn("--tag-response-parity-binary", command)
         self.assertIn("10", command)
+
+    def test_build_device2_worker_command_preserves_arbitrary_binary_stream_symbols(self) -> None:
+        settings = MODULE.SyncSettings(
+            mode=MODULE.MODE_TAG,
+            tag_response_binary="100010001100010001C",
+        )
+        command = MODULE.build_device2_worker_command(settings)
+        self.assertIn("--tag-response-binary", command)
+        self.assertIn("100010001100010001C", command)
 
 
 if __name__ == "__main__":

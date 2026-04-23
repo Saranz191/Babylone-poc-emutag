@@ -164,6 +164,7 @@ class SyncSettings:
     loop: bool = False
     loop_delay_s: float = DEFAULT_LOOP_DELAY_S
     tag_bytes_hex: str = DEFAULT_TAG_RESPONSE_HEX
+    tag_response_binary: str | None = None
     tag_response_payload_binary: str | None = None
     tag_response_parity_binary: str | None = None
     data_rate_hz: int = 106_000
@@ -298,6 +299,20 @@ def normalize_binary_bits(raw_bits: str, expected_length: int, option_name: str)
     return normalized
 
 
+def normalize_tag_response_stream_binary(raw_bits: str | None) -> str | None:
+    if raw_bits is None:
+        return None
+
+    normalized = raw_bits.strip()
+    if not normalized:
+        raise ValueError("--tag-response-binary must not be empty.")
+
+    normalized = normalized.upper()
+    if any(bit not in "01C" for bit in normalized):
+        raise ValueError("--tag-response-binary must contain only 0, 1, or C characters.")
+    return normalized
+
+
 def normalize_tag_response_binary_args(
     payload_binary: str | None,
     parity_binary: str | None,
@@ -317,6 +332,10 @@ def normalize_tag_response_binary_args(
 
 def bits_from_binary_string(raw_bits: str) -> List[int]:
     return [int(bit) for bit in raw_bits]
+
+
+def symbols_from_binary_string(raw_bits: str) -> List[str]:
+    return list(raw_bits)
 
 
 def build_tag_response_framed_bits_from_binary(
@@ -348,9 +367,20 @@ def manchester_gate_levels(bits: Sequence[int]) -> List[int]:
     return gate_levels
 
 
-def build_tag_response_gate_levels_from_framed_bits(framed_bits: Sequence[int]) -> List[int]:
+def build_tag_response_gate_levels_from_framed_bits(
+    framed_bits: Sequence[int | str],
+) -> List[int]:
     sof_gate_levels = list(ISO14443A_PICC_SOF_GATE_LEVELS)
-    payload_gate_levels = manchester_gate_levels(framed_bits)
+    payload_gate_levels: List[int] = []
+    for bit in framed_bits:
+        if bit in (1, "1"):
+            payload_gate_levels.extend((1, 0))
+        elif bit in (0, "0"):
+            payload_gate_levels.extend((0, 1))
+        elif bit in ("C", "c"):
+            payload_gate_levels.extend((1, 1))
+        else:
+            raise ValueError(f"Tag response input bits must be 0, 1, or C, got {bit!r}")
     eof_gate_levels = list(ISO14443A_PICC_EOF_GATE_LEVELS)
     return sof_gate_levels + payload_gate_levels + eof_gate_levels
 
@@ -441,13 +471,11 @@ def generate_fractional_square_burst(sample_count: int, cycles: int) -> List[int
 
 
 def build_tag_response_gate_pattern_from_framed_bits(
-    framed_bits: Sequence[int],
+    framed_bits: Sequence[int | str],
     timing: TagResponseTiming,
     frame_delay_fc: int,
-) -> tuple[List[int], List[int], List[int]]:
-    gate_levels = list(ISO14443A_PICC_SOF_GATE_LEVELS)
-    gate_levels.extend(manchester_gate_levels(framed_bits))
-    gate_levels.extend(ISO14443A_PICC_EOF_GATE_LEVELS)
+) -> tuple[List[int | str], List[int], List[int]]:
+    gate_levels = build_tag_response_gate_levels_from_framed_bits(framed_bits)
     gate_pattern = ([0] * frame_delay_samples_from_fc(frame_delay_fc)) + oversample_levels(
         gate_levels,
         timing.samples_per_half_bit,
@@ -469,7 +497,7 @@ def build_tag_response_gate_pattern(
 
 def validate_tag_response_configuration(
     timing: TagResponseTiming,
-    framed_bits: Sequence[int],
+    framed_bits: Sequence[int | str],
     gate_levels: Sequence[int],
     frame_delay_fc: int,
 ) -> None:
@@ -519,7 +547,7 @@ def generate_tag_response(
 
 
 def generate_tag_response_from_framed_bits(
-    framed_bits: Sequence[int],
+    framed_bits: Sequence[int | str],
     data_rate_hz: int,
     frame_delay_fc: int,
     gap_us: float,
@@ -570,10 +598,25 @@ def has_explicit_binary_tag_response(settings: SyncSettings) -> bool:
     )
 
 
-def resolve_tag_response_framed_bits(settings: SyncSettings) -> tuple[str, List[int]]:
+def has_freeform_binary_tag_response(settings: SyncSettings) -> bool:
+    return settings.tag_response_binary is not None
+
+
+def format_tag_response_binary_cli_arg(settings: SyncSettings) -> str:
+    if settings.tag_response_binary is None:
+        raise ValueError("tag_response_binary is not configured.")
+    return settings.tag_response_binary
+
+
+def resolve_tag_response_framed_bits(settings: SyncSettings) -> tuple[str, List[int | str]]:
+    if has_freeform_binary_tag_response(settings):
+        return (
+            "binary-symbols",
+            symbols_from_binary_string(settings.tag_response_binary),
+        )
     if has_explicit_binary_tag_response(settings):
         return (
-            "binary",
+            "binary-payload-parity",
             build_tag_response_framed_bits_from_binary(
                 settings.tag_response_payload_binary,
                 settings.tag_response_parity_binary,
@@ -1053,6 +1096,13 @@ def build_device2_worker_command(settings: SyncSettings) -> List[str]:
         str(settings.w2_sample_rate_hz),
         "--device2-worker",
     ]
+    if has_freeform_binary_tag_response(settings):
+        command.extend(
+            [
+                "--tag-response-binary",
+                format_tag_response_binary_cli_arg(settings),
+            ]
+        )
     if has_explicit_binary_tag_response(settings):
         command.extend(
             [
@@ -1211,7 +1261,15 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         default=DEFAULT_TAG_RESPONSE_HEX,
         help=(
             "Legacy hex-byte tag response. Each byte is transmitted LSB-first and odd parity is "
-            "auto-generated per byte unless the explicit binary payload/parity options are used."
+            "auto-generated per byte unless an explicit binary option is used."
+        ),
+    )
+    parser.add_argument(
+        "--tag-response-binary",
+        help=(
+            "Explicit arbitrary-length symbol stream. SOF/EOF are still added automatically. "
+            "Use 0/1 for normal Manchester bits and C for a collision bit that stays full subcarrier "
+            "for the whole bit, for example 100010001100010001C."
         ),
     )
     parser.add_argument(
@@ -1327,10 +1385,15 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
 
 
 def settings_from_args(args: argparse.Namespace) -> SyncSettings:
+    tag_response_binary = normalize_tag_response_stream_binary(args.tag_response_binary)
     tag_response_payload_binary, tag_response_parity_binary = normalize_tag_response_binary_args(
         args.tag_response_payload_binary,
         args.tag_response_parity_binary,
     )
+    if tag_response_binary is not None and tag_response_payload_binary is not None:
+        raise ValueError(
+            "Use either --tag-response-binary or the --tag-response-payload-binary/--tag-response-parity-binary pair, not both."
+        )
     settings = SyncSettings(
         mode=args.mode,
         port=args.port,
@@ -1342,9 +1405,10 @@ def settings_from_args(args: argparse.Namespace) -> SyncSettings:
         loop_delay_s=args.loop_delay_s,
         tag_bytes_hex=(
             normalize_hex_bytes(args.tag_bytes)
-            if tag_response_payload_binary is None
+            if tag_response_binary is None and tag_response_payload_binary is None
             else args.tag_bytes
         ),
+        tag_response_binary=tag_response_binary,
         tag_response_payload_binary=tag_response_payload_binary,
         tag_response_parity_binary=tag_response_parity_binary,
         data_rate_hz=args.data_rate,
@@ -1407,7 +1471,11 @@ def print_summary(
         print(f"  Reader command  : {settings.reader_command}")
     if settings.mode in (MODE_TAG, MODE_COMBINED):
         tag_response_source, framed_bits = resolve_tag_response_framed_bits(settings)
-        if tag_response_source == "binary":
+        if tag_response_source == "binary-symbols":
+            print("  Tag source      : explicit binary/collision symbol stream")
+            print(f"  Tag bits        : {settings.tag_response_binary}")
+            print("  Tag encoding    : 1=H->L, 0=L->H, C=full-subcarrier collision bit")
+        elif tag_response_source == "binary-payload-parity":
             print("  Tag source      : explicit binary payload/parity")
             print(f"  Tag payload     : {settings.tag_response_payload_binary}")
             print(f"  Tag parity      : {settings.tag_response_parity_binary}")
