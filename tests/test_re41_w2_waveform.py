@@ -47,6 +47,62 @@ class Re41W2WaveformTests(unittest.TestCase):
             [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
         )
 
+    def test_explicit_binary_payload_and_parity_keep_cli_bit_order(self) -> None:
+        framed_bits = MODULE.build_tag_response_framed_bits_from_binary("1011000011110000", "10")
+        self.assertEqual(
+            framed_bits,
+            [1, 0, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0],
+        )
+
+    def test_settings_from_args_rejects_invalid_binary_tag_payload(self) -> None:
+        args = MODULE.parse_args(
+            [
+                "--mode",
+                MODULE.MODE_TAG,
+                "--tag-response-payload-binary",
+                "1011000011110002",
+                "--tag-response-parity-binary",
+                "10",
+            ]
+        )
+        with self.assertRaisesRegex(
+            ValueError,
+            "--tag-response-payload-binary must contain only 0 and 1 characters.",
+        ):
+            MODULE.settings_from_args(args)
+
+    def test_settings_from_args_rejects_wrong_binary_parity_length(self) -> None:
+        args = MODULE.parse_args(
+            [
+                "--mode",
+                MODULE.MODE_TAG,
+                "--tag-response-payload-binary",
+                "1011000011110000",
+                "--tag-response-parity-binary",
+                "101",
+            ]
+        )
+        with self.assertRaisesRegex(
+            ValueError,
+            "--tag-response-parity-binary must be exactly 2 bits long.",
+        ):
+            MODULE.settings_from_args(args)
+
+    def test_settings_from_args_requires_both_binary_options(self) -> None:
+        args = MODULE.parse_args(
+            [
+                "--mode",
+                MODULE.MODE_TAG,
+                "--tag-response-payload-binary",
+                "1011000011110000",
+            ]
+        )
+        with self.assertRaisesRegex(
+            ValueError,
+            "Binary tag-response mode requires both --tag-response-payload-binary and --tag-response-parity-binary.",
+        ):
+            MODULE.settings_from_args(args)
+
     def test_gate_pattern_contains_dft_sof_payload_and_eof(self) -> None:
         timing = MODULE.resolve_tag_response_timing(106_000)
         payload_bits, gate_levels, gate_pattern = MODULE.build_tag_response_gate_pattern(
@@ -127,6 +183,40 @@ class Re41W2WaveformTests(unittest.TestCase):
         )
         self.assertEqual(waveform[:expected_dft_samples], [0] * expected_dft_samples)
         self.assertEqual(expected_dft_samples, 6482)
+
+    def test_build_tag_pattern_uses_explicit_binary_path_without_hex_parity_generation(self) -> None:
+        settings = MODULE.SyncSettings(
+            mode=MODULE.MODE_TAG,
+            tag_bytes_hex="not used in binary mode",
+            tag_response_payload_binary="1011000011110000",
+            tag_response_parity_binary="10",
+            w2_sample_rate_hz=MODULE.CARRIER_FREQUENCY_HZ,
+        )
+        timing, pattern = MODULE.build_tag_pattern(settings, include_frame_delay=False)
+        expected_bits = MODULE.build_tag_response_framed_bits_from_binary("1011000011110000", "10")
+        _, gate_levels, _ = MODULE.build_tag_response_gate_pattern_from_framed_bits(
+            expected_bits,
+            timing,
+            0,
+        )
+        observed_gate_levels = [
+            pattern[level_index * timing.samples_per_half_bit]
+            for level_index in range(len(gate_levels))
+        ]
+        self.assertEqual(observed_gate_levels, gate_levels)
+        self.assertEqual(len(pattern), len(gate_levels) * timing.samples_per_half_bit)
+
+    def test_build_device2_worker_command_preserves_binary_tag_response_options(self) -> None:
+        settings = MODULE.SyncSettings(
+            mode=MODULE.MODE_TAG,
+            tag_response_payload_binary="1011000011110000",
+            tag_response_parity_binary="10",
+        )
+        command = MODULE.build_device2_worker_command(settings)
+        self.assertIn("--tag-response-payload-binary", command)
+        self.assertIn("1011000011110000", command)
+        self.assertIn("--tag-response-parity-binary", command)
+        self.assertIn("10", command)
 
 
 if __name__ == "__main__":

@@ -38,11 +38,12 @@ DEFAULT_VPLUS_VOLTAGE_V = 3.3
 DEFAULT_W2_SAMPLE_RATE_HZ = 75_000_000
 DEFAULT_DEVICE2_W1_IDLE_VOLTAGE_V = 3.3
 DEVICE2_W1_IDLE_PAD_SAMPLES = 4
-DEFAULT_TAG_RESPONSE_HEX = "04 00"
+DEFAULT_TAG_RESPONSE_HEX = "11 11"
 ISO14443A_PICC_RESPONSE_DFT_US = 86.4
 ISO14443A_PICC_SOF_GATE_LEVELS = (1, 0)
 ISO14443A_PICC_EOF_GATE_LEVELS = (0, 0)
-DEFAULT_FRAME_DELAY_FC = round(CARRIER_FREQUENCY_HZ * (ISO14443A_PICC_RESPONSE_DFT_US * 1e-6))
+# DEFAULT_FRAME_DELAY_FC = round(CARRIER_FREQUENCY_HZ * (ISO14443A_PICC_RESPONSE_DFT_US * 1e-6))
+DEFAULT_FRAME_DELAY_FC = 2189
 DEFAULT_TRIGGER_TIMEOUT_S = 5.0
 DEFAULT_TRIGGER_INPUT_SAMPLE_RATE_HZ = CARRIER_FREQUENCY_HZ
 DEFAULT_TRIGGER_CHUNK_SAMPLES = 256
@@ -163,6 +164,8 @@ class SyncSettings:
     loop: bool = False
     loop_delay_s: float = DEFAULT_LOOP_DELAY_S
     tag_bytes_hex: str = DEFAULT_TAG_RESPONSE_HEX
+    tag_response_payload_binary: str | None = None
+    tag_response_parity_binary: str | None = None
     data_rate_hz: int = 106_000
     frame_delay_fc: int = DEFAULT_FRAME_DELAY_FC
     gap_us: float = 0.0
@@ -286,6 +289,46 @@ def parse_hex_bytes(raw_hex: str) -> bytes:
     return bytes(int(token.replace("0x", "").replace("0X", ""), 16) for token in tokens)
 
 
+def normalize_binary_bits(raw_bits: str, expected_length: int, option_name: str) -> str:
+    normalized = raw_bits.strip()
+    if len(normalized) != expected_length:
+        raise ValueError(f"{option_name} must be exactly {expected_length} bits long.")
+    if any(bit not in "01" for bit in normalized):
+        raise ValueError(f"{option_name} must contain only 0 and 1 characters.")
+    return normalized
+
+
+def normalize_tag_response_binary_args(
+    payload_binary: str | None,
+    parity_binary: str | None,
+) -> tuple[str | None, str | None]:
+    if payload_binary is None and parity_binary is None:
+        return None, None
+    if payload_binary is None or parity_binary is None:
+        raise ValueError(
+            "Binary tag-response mode requires both --tag-response-payload-binary and "
+            "--tag-response-parity-binary."
+        )
+    return (
+        normalize_binary_bits(payload_binary, 16, "--tag-response-payload-binary"),
+        normalize_binary_bits(parity_binary, 2, "--tag-response-parity-binary"),
+    )
+
+
+def bits_from_binary_string(raw_bits: str) -> List[int]:
+    return [int(bit) for bit in raw_bits]
+
+
+def build_tag_response_framed_bits_from_binary(
+    payload_binary: str,
+    parity_binary: str,
+) -> List[int]:
+    """Keep CLI bit order exactly: payload[0] is the first transmitted payload bit."""
+    payload_bits = bits_from_binary_string(payload_binary)
+    parity_bits = bits_from_binary_string(parity_binary)
+    return payload_bits[:8] + [parity_bits[0]] + payload_bits[8:] + [parity_bits[1]]
+
+
 def bits_with_odd_parity_lsb_first(data: Iterable[int]) -> List[int]:
     framed_bits: List[int] = []
     for byte in data:
@@ -305,11 +348,15 @@ def manchester_gate_levels(bits: Sequence[int]) -> List[int]:
     return gate_levels
 
 
-def build_tag_response_gate_levels(data_bytes: Iterable[int]) -> List[int]:
+def build_tag_response_gate_levels_from_framed_bits(framed_bits: Sequence[int]) -> List[int]:
     sof_gate_levels = list(ISO14443A_PICC_SOF_GATE_LEVELS)
-    payload_gate_levels = manchester_gate_levels(bits_with_odd_parity_lsb_first(data_bytes))
+    payload_gate_levels = manchester_gate_levels(framed_bits)
     eof_gate_levels = list(ISO14443A_PICC_EOF_GATE_LEVELS)
     return sof_gate_levels + payload_gate_levels + eof_gate_levels
+
+
+def build_tag_response_gate_levels(data_bytes: Iterable[int]) -> List[int]:
+    return build_tag_response_gate_levels_from_framed_bits(bits_with_odd_parity_lsb_first(data_bytes))
 
 
 def resolve_tag_response_timing(data_rate_hz: int) -> TagResponseTiming:
@@ -393,29 +440,40 @@ def generate_fractional_square_burst(sample_count: int, cycles: int) -> List[int
     return pattern
 
 
-def build_tag_response_gate_pattern(
-    data_bytes: Iterable[int],
+def build_tag_response_gate_pattern_from_framed_bits(
+    framed_bits: Sequence[int],
     timing: TagResponseTiming,
     frame_delay_fc: int,
 ) -> tuple[List[int], List[int], List[int]]:
-    payload_bits = bits_with_odd_parity_lsb_first(data_bytes)
     gate_levels = list(ISO14443A_PICC_SOF_GATE_LEVELS)
-    gate_levels.extend(manchester_gate_levels(payload_bits))
+    gate_levels.extend(manchester_gate_levels(framed_bits))
     gate_levels.extend(ISO14443A_PICC_EOF_GATE_LEVELS)
     gate_pattern = ([0] * frame_delay_samples_from_fc(frame_delay_fc)) + oversample_levels(
         gate_levels,
         timing.samples_per_half_bit,
     )
-    return payload_bits, gate_levels, gate_pattern
+    return list(framed_bits), gate_levels, gate_pattern
+
+
+def build_tag_response_gate_pattern(
+    data_bytes: Iterable[int],
+    timing: TagResponseTiming,
+    frame_delay_fc: int,
+) -> tuple[List[int], List[int], List[int]]:
+    return build_tag_response_gate_pattern_from_framed_bits(
+        bits_with_odd_parity_lsb_first(data_bytes),
+        timing,
+        frame_delay_fc,
+    )
 
 
 def validate_tag_response_configuration(
     timing: TagResponseTiming,
-    payload_bits: Sequence[int],
+    framed_bits: Sequence[int],
     gate_levels: Sequence[int],
     frame_delay_fc: int,
 ) -> None:
-    if not payload_bits:
+    if not framed_bits:
         raise ValueError("Tag response payload must contain at least one data bit.")
     if timing.samples_per_bit % 2 != 0:
         raise ValueError("samples_per_bit must be even for Manchester half-bits.")
@@ -450,14 +508,33 @@ def generate_tag_response(
     output_sample_rate_hz: int | None = None,
     allow_noniso_timing: bool = False,
 ) -> List[int]:
+    return generate_tag_response_from_framed_bits(
+        bits_with_odd_parity_lsb_first(data_bytes),
+        data_rate_hz,
+        frame_delay_fc,
+        gap_us,
+        output_sample_rate_hz=output_sample_rate_hz,
+        allow_noniso_timing=allow_noniso_timing,
+    )
+
+
+def generate_tag_response_from_framed_bits(
+    framed_bits: Sequence[int],
+    data_rate_hz: int,
+    frame_delay_fc: int,
+    gap_us: float,
+    *,
+    output_sample_rate_hz: int | None = None,
+    allow_noniso_timing: bool = False,
+) -> List[int]:
     timing = resolve_tag_response_timing(data_rate_hz)
     output_sample_rate_hz = timing.sample_rate_hz if output_sample_rate_hz is None else output_sample_rate_hz
-    payload_bits, gate_levels, gate_pattern = build_tag_response_gate_pattern(
-        data_bytes,
+    framed_bits, gate_levels, _ = build_tag_response_gate_pattern_from_framed_bits(
+        framed_bits,
         timing,
         frame_delay_fc,
     )
-    validate_tag_response_configuration(timing, payload_bits, gate_levels, frame_delay_fc)
+    validate_tag_response_configuration(timing, framed_bits, gate_levels, frame_delay_fc)
 
     use_nearest_timing = allow_noniso_timing or (output_sample_rate_hz != timing.sample_rate_hz)
 
@@ -484,6 +561,25 @@ def generate_tag_response(
         waveform.extend(burst if gate_level else silence)
     waveform.extend([0] * gap_samples_from_us(gap_us, timing.sample_rate_hz))
     return waveform
+
+
+def has_explicit_binary_tag_response(settings: SyncSettings) -> bool:
+    return (
+        settings.tag_response_payload_binary is not None
+        and settings.tag_response_parity_binary is not None
+    )
+
+
+def resolve_tag_response_framed_bits(settings: SyncSettings) -> tuple[str, List[int]]:
+    if has_explicit_binary_tag_response(settings):
+        return (
+            "binary",
+            build_tag_response_framed_bits_from_binary(
+                settings.tag_response_payload_binary,
+                settings.tag_response_parity_binary,
+            ),
+        )
+    return ("hex", bits_with_odd_parity_lsb_first(parse_hex_bytes(settings.tag_bytes_hex)))
 
 
 def enforce_pattern_constraints(pattern: Sequence[int]) -> List[int]:
@@ -928,7 +1024,7 @@ def fast_exit_after_keyboard_interrupt() -> None:
 
 
 def build_device2_worker_command(settings: SyncSettings) -> List[str]:
-    return [
+    command = [
         sys.executable,
         str(Path(__file__).resolve()),
         "--mode",
@@ -957,6 +1053,16 @@ def build_device2_worker_command(settings: SyncSettings) -> List[str]:
         str(settings.w2_sample_rate_hz),
         "--device2-worker",
     ]
+    if has_explicit_binary_tag_response(settings):
+        command.extend(
+            [
+                "--tag-response-payload-binary",
+                settings.tag_response_payload_binary,
+                "--tag-response-parity-binary",
+                settings.tag_response_parity_binary,
+            ]
+        )
+    return command
 
 
 def start_device2_worker_process(settings: SyncSettings) -> subprocess.Popen:
@@ -1040,16 +1146,16 @@ def validate_settings(settings: SyncSettings) -> None:
         validate_positive_float(settings.w1_bias_voltage_v, "w1_bias_voltage_v")
 
     if settings.mode in (MODE_TAG, MODE_COMBINED):
-        tag_bytes = parse_hex_bytes(settings.tag_bytes_hex)
         timing = resolve_tag_response_timing(settings.data_rate_hz)
-        payload_bits, gate_levels, _ = build_tag_response_gate_pattern(
-            tag_bytes,
+        _, framed_bits = resolve_tag_response_framed_bits(settings)
+        framed_bits, gate_levels, _ = build_tag_response_gate_pattern_from_framed_bits(
+            framed_bits,
             timing,
             settings.frame_delay_fc,
         )
         validate_tag_response_configuration(
             timing,
-            payload_bits,
+            framed_bits,
             gate_levels,
             settings.frame_delay_fc,
         )
@@ -1100,7 +1206,28 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--reader-command-delay-s", type=float, default=DEFAULT_COMMAND_DELAY_S)
     parser.add_argument("--loop", action="store_true", help="Repeat reader mode commands until Ctrl+C.")
     parser.add_argument("--loop-delay-s", type=float, default=DEFAULT_LOOP_DELAY_S, help="Delay between reader loop iterations.")
-    parser.add_argument("--tag-bytes", default=DEFAULT_TAG_RESPONSE_HEX)
+    parser.add_argument(
+        "--tag-bytes",
+        default=DEFAULT_TAG_RESPONSE_HEX,
+        help=(
+            "Legacy hex-byte tag response. Each byte is transmitted LSB-first and odd parity is "
+            "auto-generated per byte unless the explicit binary payload/parity options are used."
+        ),
+    )
+    parser.add_argument(
+        "--tag-response-payload-binary",
+        help=(
+            "Explicit 16-bit payload bit string. When paired with --tag-response-parity-binary, "
+            "the payload is transmitted exactly as payload[0:8], parity[0], payload[8:16], parity[1]."
+        ),
+    )
+    parser.add_argument(
+        "--tag-response-parity-binary",
+        help=(
+            "Explicit 2-bit parity string for the binary tag-response path. No parity bits are "
+            "auto-generated when this path is used."
+        ),
+    )
     parser.add_argument("--data-rate", type=int, default=106_000, choices=tuple(TAG_RESPONSE_SUBCARRIER_DIVISORS.keys()))
     parser.add_argument("--frame-delay-fc", type=int, default=DEFAULT_FRAME_DELAY_FC)
     parser.add_argument("--gap-us", type=float, default=0.0)
@@ -1200,6 +1327,10 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
 
 
 def settings_from_args(args: argparse.Namespace) -> SyncSettings:
+    tag_response_payload_binary, tag_response_parity_binary = normalize_tag_response_binary_args(
+        args.tag_response_payload_binary,
+        args.tag_response_parity_binary,
+    )
     settings = SyncSettings(
         mode=args.mode,
         port=args.port,
@@ -1209,7 +1340,13 @@ def settings_from_args(args: argparse.Namespace) -> SyncSettings:
         reader_command_delay_s=args.reader_command_delay_s,
         loop=args.loop,
         loop_delay_s=args.loop_delay_s,
-        tag_bytes_hex=normalize_hex_bytes(args.tag_bytes),
+        tag_bytes_hex=(
+            normalize_hex_bytes(args.tag_bytes)
+            if tag_response_payload_binary is None
+            else args.tag_bytes
+        ),
+        tag_response_payload_binary=tag_response_payload_binary,
+        tag_response_parity_binary=tag_response_parity_binary,
         data_rate_hz=args.data_rate,
         frame_delay_fc=args.frame_delay_fc,
         gap_us=args.gap_us,
@@ -1269,7 +1406,15 @@ def print_summary(
             print(f"  Setup command   : {settings.reader_setup_command}")
         print(f"  Reader command  : {settings.reader_command}")
     if settings.mode in (MODE_TAG, MODE_COMBINED):
-        print(f"  Tag bytes       : {settings.tag_bytes_hex}")
+        tag_response_source, framed_bits = resolve_tag_response_framed_bits(settings)
+        if tag_response_source == "binary":
+            print("  Tag source      : explicit binary payload/parity")
+            print(f"  Tag payload     : {settings.tag_response_payload_binary}")
+            print(f"  Tag parity      : {settings.tag_response_parity_binary}")
+        else:
+            print("  Tag source      : hex bytes with auto odd parity")
+            print(f"  Tag bytes       : {settings.tag_bytes_hex}")
+        print(f"  Tag bit stream  : {''.join(str(bit) for bit in framed_bits)}")
         print(f"  Data rate       : {settings.data_rate_hz:,} bps")
         print(f"  Effective rate  : {timing.effective_data_rate_hz:,.1f} bps")
         print(f"  Bit time        : {timing.bit_time_us:.3f} us")
@@ -1317,10 +1462,10 @@ def print_summary(
 
 def build_tag_pattern(settings: SyncSettings, include_frame_delay: bool) -> tuple[TagResponseTiming, List[int]]:
     timing = resolve_tag_response_timing(settings.data_rate_hz)
-    tag_bytes = parse_hex_bytes(settings.tag_bytes_hex)
+    _, framed_bits = resolve_tag_response_framed_bits(settings)
     pattern = enforce_pattern_constraints(
-        generate_tag_response(
-            data_bytes=tag_bytes,
+        generate_tag_response_from_framed_bits(
+            framed_bits=framed_bits,
             data_rate_hz=settings.data_rate_hz,
             frame_delay_fc=settings.frame_delay_fc if include_frame_delay else 0,
             gap_us=settings.gap_us,
