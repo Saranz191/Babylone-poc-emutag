@@ -191,7 +191,7 @@ class SyncSettings:
 
 TAG_RESPONSE_SUBCARRIER_DIVISORS = {
     106_000: 16,
-    212_000: 64,
+    212_000: 16,
     424_000: 32,
     848_000: 16,
     1_700_000: 8,
@@ -455,6 +455,61 @@ def generate_subcarrier_burst(samples_per_half_bit: int, samples_per_cycle: int)
     return generate_square_subcarrier(samples_per_half_bit, samples_per_cycle)
 
 
+def invert_waveform_levels(samples: Sequence[int]) -> List[int]:
+    return [0 if sample else 1 for sample in samples]
+
+
+def generate_phase_subcarrier_burst(
+    sample_count: int,
+    *,
+    samples_per_cycle: int | None = None,
+    cycles: int | None = None,
+    inverted: bool = False,
+) -> List[int]:
+    if samples_per_cycle is None and cycles is None:
+        raise ValueError("Either samples_per_cycle or cycles must be supplied.")
+    if samples_per_cycle is not None and cycles is not None:
+        raise ValueError("Use samples_per_cycle for exact timing or cycles for fractional timing, not both.")
+
+    if samples_per_cycle is not None:
+        burst = generate_square_subcarrier(sample_count, samples_per_cycle)
+    else:
+        assert cycles is not None
+        burst = generate_fractional_square_burst(sample_count, cycles)
+    return invert_waveform_levels(burst) if inverted else burst
+
+
+def generate_212kbps_phase_bit(
+    bit: int | str,
+    bit_samples: int,
+    *,
+    samples_per_cycle: int | None = None,
+    cycles_per_bit: int | None = None,
+) -> List[int]:
+    def phase_bit(inverted: bool) -> List[int]:
+        if samples_per_cycle is not None:
+            return generate_phase_subcarrier_burst(
+                bit_samples,
+                samples_per_cycle=samples_per_cycle,
+                inverted=inverted,
+            )
+        if cycles_per_bit is None:
+            raise ValueError("cycles_per_bit is required for fractional 212 kbps timing.")
+        return generate_phase_subcarrier_burst(
+            bit_samples,
+            cycles=cycles_per_bit,
+            inverted=inverted,
+        )
+
+    if bit in (1, "1"):
+        return phase_bit(inverted=False)
+    if bit in (0, "0"):
+        return phase_bit(inverted=True)
+    if bit in ("C", "c"):
+        return phase_bit(inverted=False)
+    raise ValueError(f"Tag response input bits must be 0, 1, or C, got {bit!r}")
+
+
 def generate_fractional_square_burst(sample_count: int, cycles: int) -> List[int]:
     if sample_count <= 0:
         return []
@@ -525,6 +580,80 @@ def validate_tag_response_configuration(
             raise ValueError("106 kbps Type A responses must use an fc/16 subcarrier.")
         if timing.subcarrier_cycles_per_half_bit != 4:
             raise ValueError("106 kbps Type A responses must contain 4 subcarrier cycles per half-bit.")
+    if timing.requested_data_rate_hz == 212_000:
+        if timing.samples_per_bit != 64:
+            raise ValueError("212 kbps Type A responses must use 64 carrier cycles per bit.")
+        if timing.samples_per_half_bit != 32:
+            raise ValueError("212 kbps Type A responses must use 32 carrier cycles per half-bit.")
+        if timing.samples_per_subcarrier_cycle != 16:
+            raise ValueError("212 kbps Type A responses must use an fc/16 subcarrier.")
+        if timing.subcarrier_cycles_per_bit != 4:
+            raise ValueError("212 kbps Type A responses must contain 4 subcarrier cycles per bit.")
+        if timing.subcarrier_cycles_per_half_bit != 2:
+            raise ValueError("212 kbps Type A responses must contain 2 subcarrier cycles per half-bit.")
+
+
+def generate_212kbps_tag_response_from_framed_bits(
+    framed_bits: Sequence[int | str],
+    timing: TagResponseTiming,
+    frame_delay_fc: int,
+    gap_us: float,
+    output_sample_rate_hz: int,
+) -> List[int]:
+    use_nearest_timing = output_sample_rate_hz != timing.sample_rate_hz
+    preamble_bits = [1, 0]
+
+    if use_nearest_timing:
+        target_half_bit_samples = (timing.samples_per_half_bit / timing.sample_rate_hz) * output_sample_rate_hz
+        target_bit_samples = (timing.samples_per_bit / timing.sample_rate_hz) * output_sample_rate_hz
+        eof_half_sample_counts = allocate_nearest_sample_counts(2, target_half_bit_samples)
+        bit_sample_counts = allocate_nearest_sample_counts(len(preamble_bits) + len(framed_bits), target_bit_samples)
+        frame_delay_samples = round((frame_delay_fc / timing.sample_rate_hz) * output_sample_rate_hz)
+        gap_samples = gap_samples_from_us(gap_us, output_sample_rate_hz)
+        exact_samples_per_cycle: int | None = None
+        bit_cycles = timing.subcarrier_cycles_per_bit
+    else:
+        eof_half_sample_counts = [timing.samples_per_half_bit] * 2
+        bit_sample_counts = [timing.samples_per_bit] * (len(preamble_bits) + len(framed_bits))
+        frame_delay_samples = frame_delay_samples_from_fc(frame_delay_fc)
+        gap_samples = gap_samples_from_us(gap_us, timing.sample_rate_hz)
+        exact_samples_per_cycle = timing.samples_per_subcarrier_cycle
+        bit_cycles = None
+
+    bit_count_index = 0
+
+    def next_bit_count() -> int:
+        nonlocal bit_count_index
+        sample_count = bit_sample_counts[bit_count_index]
+        bit_count_index += 1
+        return sample_count
+
+    waveform = [0] * frame_delay_samples
+
+    for bit in preamble_bits:
+        waveform.extend(
+            generate_212kbps_phase_bit(
+                bit,
+                next_bit_count(),
+                samples_per_cycle=exact_samples_per_cycle,
+                cycles_per_bit=bit_cycles,
+            )
+        )
+
+    for bit in framed_bits:
+        waveform.extend(
+            generate_212kbps_phase_bit(
+                bit,
+                next_bit_count(),
+                samples_per_cycle=exact_samples_per_cycle,
+                cycles_per_bit=bit_cycles,
+            )
+        )
+
+    for eof_half_samples in eof_half_sample_counts:
+        waveform.extend([0] * eof_half_samples)
+    waveform.extend([0] * gap_samples)
+    return waveform
 
 
 def generate_tag_response(
@@ -565,6 +694,15 @@ def generate_tag_response_from_framed_bits(
     validate_tag_response_configuration(timing, framed_bits, gate_levels, frame_delay_fc)
 
     use_nearest_timing = allow_noniso_timing or (output_sample_rate_hz != timing.sample_rate_hz)
+
+    if timing.requested_data_rate_hz == 212_000:
+        return generate_212kbps_tag_response_from_framed_bits(
+            framed_bits,
+            timing,
+            frame_delay_fc,
+            gap_us,
+            output_sample_rate_hz,
+        )
 
     if use_nearest_timing:
         target_half_bit_samples = (timing.samples_per_half_bit / timing.sample_rate_hz) * output_sample_rate_hz
@@ -1094,6 +1232,16 @@ def build_device2_worker_command(settings: SyncSettings) -> List[str]:
         str(settings.device2_w1_low_samples),
         "--w2-sample-rate",
         str(settings.w2_sample_rate_hz),
+        "--w2-amplitude",
+        str(settings.w2_amplitude_v),
+        "--data-rate",
+        str(settings.data_rate_hz),
+        "--frame-delay-fc",
+        str(settings.frame_delay_fc),
+        "--gap-us",
+        str(settings.gap_us),
+        "--vplus",
+        str(settings.vplus_voltage_v),
         "--device2-worker",
     ]
     if has_freeform_binary_tag_response(settings):
@@ -1112,6 +1260,8 @@ def build_device2_worker_command(settings: SyncSettings) -> List[str]:
                 settings.tag_response_parity_binary,
             ]
         )
+    if not has_freeform_binary_tag_response(settings) and not has_explicit_binary_tag_response(settings):
+        command.extend(["--tag-bytes", settings.tag_bytes_hex])
     return command
 
 
@@ -1474,7 +1624,6 @@ def print_summary(
         if tag_response_source == "binary-symbols":
             print("  Tag source      : explicit binary/collision symbol stream")
             print(f"  Tag bits        : {settings.tag_response_binary}")
-            print("  Tag encoding    : 1=H->L, 0=L->H, C=full-subcarrier collision bit")
         elif tag_response_source == "binary-payload-parity":
             print("  Tag source      : explicit binary payload/parity")
             print(f"  Tag payload     : {settings.tag_response_payload_binary}")
@@ -1482,6 +1631,11 @@ def print_summary(
         else:
             print("  Tag source      : hex bytes with auto odd parity")
             print(f"  Tag bytes       : {settings.tag_bytes_hex}")
+        if settings.data_rate_hz == 212_000:
+            print("  Tag encoding    : 1=normal-phase 4 cycles, 0=inverted-phase 4 cycles, C=normal-phase collision bit")
+            print("  Tag SOF         : preamble bits 1 then 0")
+        else:
+            print("  Tag encoding    : 1=H->L, 0=L->H, C=full-subcarrier collision bit")
         print(f"  Tag bit stream  : {''.join(str(bit) for bit in framed_bits)}")
         print(f"  Data rate       : {settings.data_rate_hz:,} bps")
         print(f"  Effective rate  : {timing.effective_data_rate_hz:,.1f} bps")

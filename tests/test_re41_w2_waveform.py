@@ -40,6 +40,17 @@ class Re41W2WaveformTests(unittest.TestCase):
         self.assertEqual(timing.subcarrier_cycles_per_bit, 8)
         self.assertAlmostEqual(timing.bit_time_us, (128 / MODULE.CARRIER_FREQUENCY_HZ) * 1e6)
 
+    def test_resolve_tag_response_timing_uses_reference_212k_values(self) -> None:
+        timing = MODULE.resolve_tag_response_timing(212_000)
+        self.assertEqual(timing.samples_per_bit, 64)
+        self.assertEqual(timing.samples_per_half_bit, 32)
+        self.assertEqual(timing.samples_per_subcarrier_cycle, 16)
+        self.assertEqual(timing.subcarrier_cycles_per_half_bit, 2)
+        self.assertEqual(timing.subcarrier_cycles_per_bit, 4)
+        self.assertAlmostEqual(timing.subcarrier_freq_hz, 847_500.0)
+        self.assertAlmostEqual(timing.effective_data_rate_hz, 211_875.0)
+        self.assertAlmostEqual(timing.bit_time_us, (64 / MODULE.CARRIER_FREQUENCY_HZ) * 1e6)
+
     def test_payload_bits_are_lsb_first_with_odd_parity_per_byte(self) -> None:
         payload_bits = MODULE.bits_with_odd_parity_lsb_first(bytes([0x04, 0x00]))
         self.assertEqual(
@@ -207,6 +218,43 @@ class Re41W2WaveformTests(unittest.TestCase):
         )
         self.assertEqual(sof_silence, [0] * timing.samples_per_half_bit)
 
+    def test_212_waveform_payload_1001_uses_four_cycle_phase_per_bit(self) -> None:
+        timing = MODULE.resolve_tag_response_timing(212_000)
+        waveform = MODULE.generate_tag_response_from_framed_bits(
+            MODULE.bits_from_binary_string("1001"),
+            212_000,
+            frame_delay_fc=0,
+            gap_us=0.0,
+        )
+        one_bit = MODULE.generate_square_subcarrier(
+            timing.samples_per_bit,
+            timing.samples_per_subcarrier_cycle,
+        )
+        zero_bit = MODULE.invert_waveform_levels(one_bit)
+
+        sof_end = 2 * timing.samples_per_bit
+        self.assertEqual(waveform[:sof_end], one_bit + zero_bit)
+
+        payload_start = sof_end
+        payload_end = payload_start + (4 * timing.samples_per_bit)
+        self.assertEqual(waveform[payload_start:payload_end], one_bit + zero_bit + zero_bit + one_bit)
+        self.assertEqual(len(one_bit), timing.samples_per_bit)
+        self.assertEqual(zero_bit, MODULE.invert_waveform_levels(one_bit))
+
+    def test_212_default_w2_rate_builds_phase_per_bit_pattern(self) -> None:
+        settings = MODULE.SyncSettings(
+            mode=MODULE.MODE_TAG,
+            tag_response_binary="1001",
+            data_rate_hz=212_000,
+            frame_delay_fc=2189,
+        )
+        timing, pattern = MODULE.build_tag_pattern(settings, include_frame_delay=True)
+        expected_dft_samples = round((settings.frame_delay_fc / timing.sample_rate_hz) * settings.w2_sample_rate_hz)
+
+        self.assertEqual(timing.subcarrier_cycles_per_bit, 4)
+        self.assertEqual(pattern[:expected_dft_samples], [0] * expected_dft_samples)
+        self.assertIn(1, pattern[expected_dft_samples:])
+
     def test_default_frame_delay_constant_is_positive(self) -> None:
         actual_dft_us = (MODULE.DEFAULT_FRAME_DELAY_FC / MODULE.CARRIER_FREQUENCY_HZ) * 1e6
         self.assertGreater(MODULE.DEFAULT_FRAME_DELAY_FC, 0)
@@ -330,6 +378,19 @@ class Re41W2WaveformTests(unittest.TestCase):
         command = MODULE.build_device2_worker_command(settings)
         self.assertIn("--tag-response-binary", command)
         self.assertIn("100010001100010001C", command)
+
+    def test_build_device2_worker_command_preserves_212_timing_options(self) -> None:
+        settings = MODULE.SyncSettings(
+            mode=MODULE.MODE_TAG,
+            tag_response_binary="1001",
+            data_rate_hz=212_000,
+            frame_delay_fc=2189,
+            gap_us=3.5,
+        )
+        command = MODULE.build_device2_worker_command(settings)
+        self.assertEqual(command[command.index("--data-rate") + 1], "212000")
+        self.assertEqual(command[command.index("--frame-delay-fc") + 1], "2189")
+        self.assertEqual(command[command.index("--gap-us") + 1], "3.5")
 
 
 if __name__ == "__main__":
