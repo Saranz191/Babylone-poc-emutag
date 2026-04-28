@@ -192,7 +192,7 @@ class SyncSettings:
 TAG_RESPONSE_SUBCARRIER_DIVISORS = {
     106_000: 16,
     212_000: 16,
-    424_000: 32,
+    424_000: 16,
     848_000: 16,
     1_700_000: 8,
     3_390_000: 4,
@@ -207,6 +207,12 @@ TAG_RESPONSE_BIT_DIVISORS = {
     1_700_000: 8,
     3_390_000: 4,
     6_780_000: 2,
+}
+
+BPSK_TAG_RESPONSE_CYCLES_PER_BIT = {
+    212_000: 4,
+    424_000: 2,
+    848_000: 1,
 }
 
 
@@ -479,7 +485,7 @@ def generate_phase_subcarrier_burst(
     return invert_waveform_levels(burst) if inverted else burst
 
 
-def generate_212kbps_phase_bit(
+def generate_bpsk_phase_bit(
     bit: int | str,
     bit_samples: int,
     *,
@@ -494,7 +500,7 @@ def generate_212kbps_phase_bit(
                 inverted=inverted,
             )
         if cycles_per_bit is None:
-            raise ValueError("cycles_per_bit is required for fractional 212 kbps timing.")
+            raise ValueError("cycles_per_bit is required for fractional BPSK timing.")
         return generate_phase_subcarrier_burst(
             bit_samples,
             cycles=cycles_per_bit,
@@ -562,7 +568,10 @@ def validate_tag_response_configuration(
         raise ValueError("samples_per_bit must be even for Manchester half-bits.")
     if timing.samples_per_bit != timing.samples_per_half_bit * 2:
         raise ValueError("samples_per_half_bit must be exactly half of samples_per_bit.")
-    if timing.samples_per_half_bit % timing.samples_per_subcarrier_cycle != 0:
+    if (
+        timing.requested_data_rate_hz not in BPSK_TAG_RESPONSE_CYCLES_PER_BIT
+        and timing.samples_per_half_bit % timing.samples_per_subcarrier_cycle != 0
+    ):
         raise ValueError("Each Manchester half-bit must contain an integer number of subcarrier cycles.")
     if list(gate_levels[:2]) != list(ISO14443A_PICC_SOF_GATE_LEVELS):
         raise ValueError("ISO14443A Type A response must start with the PICC SOF gate pattern.")
@@ -580,20 +589,18 @@ def validate_tag_response_configuration(
             raise ValueError("106 kbps Type A responses must use an fc/16 subcarrier.")
         if timing.subcarrier_cycles_per_half_bit != 4:
             raise ValueError("106 kbps Type A responses must contain 4 subcarrier cycles per half-bit.")
-    if timing.requested_data_rate_hz == 212_000:
-        if timing.samples_per_bit != 64:
-            raise ValueError("212 kbps Type A responses must use 64 carrier cycles per bit.")
-        if timing.samples_per_half_bit != 32:
-            raise ValueError("212 kbps Type A responses must use 32 carrier cycles per half-bit.")
+    if timing.requested_data_rate_hz in BPSK_TAG_RESPONSE_CYCLES_PER_BIT:
+        expected_cycles_per_bit = BPSK_TAG_RESPONSE_CYCLES_PER_BIT[timing.requested_data_rate_hz]
         if timing.samples_per_subcarrier_cycle != 16:
-            raise ValueError("212 kbps Type A responses must use an fc/16 subcarrier.")
-        if timing.subcarrier_cycles_per_bit != 4:
-            raise ValueError("212 kbps Type A responses must contain 4 subcarrier cycles per bit.")
-        if timing.subcarrier_cycles_per_half_bit != 2:
-            raise ValueError("212 kbps Type A responses must contain 2 subcarrier cycles per half-bit.")
+            raise ValueError("BPSK Type A responses must use an fc/16 subcarrier.")
+        if timing.subcarrier_cycles_per_bit != expected_cycles_per_bit:
+            raise ValueError(
+                f"{timing.requested_data_rate_hz} bps Type A BPSK responses must contain "
+                f"{expected_cycles_per_bit} subcarrier cycles per bit."
+            )
 
 
-def generate_212kbps_tag_response_from_framed_bits(
+def generate_bpsk_tag_response_from_framed_bits(
     framed_bits: Sequence[int | str],
     timing: TagResponseTiming,
     frame_delay_fc: int,
@@ -632,7 +639,7 @@ def generate_212kbps_tag_response_from_framed_bits(
 
     for bit in preamble_bits:
         waveform.extend(
-            generate_212kbps_phase_bit(
+            generate_bpsk_phase_bit(
                 bit,
                 next_bit_count(),
                 samples_per_cycle=exact_samples_per_cycle,
@@ -642,7 +649,7 @@ def generate_212kbps_tag_response_from_framed_bits(
 
     for bit in framed_bits:
         waveform.extend(
-            generate_212kbps_phase_bit(
+            generate_bpsk_phase_bit(
                 bit,
                 next_bit_count(),
                 samples_per_cycle=exact_samples_per_cycle,
@@ -695,8 +702,8 @@ def generate_tag_response_from_framed_bits(
 
     use_nearest_timing = allow_noniso_timing or (output_sample_rate_hz != timing.sample_rate_hz)
 
-    if timing.requested_data_rate_hz == 212_000:
-        return generate_212kbps_tag_response_from_framed_bits(
+    if timing.requested_data_rate_hz in BPSK_TAG_RESPONSE_CYCLES_PER_BIT:
+        return generate_bpsk_tag_response_from_framed_bits(
             framed_bits,
             timing,
             frame_delay_fc,
@@ -1631,8 +1638,13 @@ def print_summary(
         else:
             print("  Tag source      : hex bytes with auto odd parity")
             print(f"  Tag bytes       : {settings.tag_bytes_hex}")
-        if settings.data_rate_hz == 212_000:
-            print("  Tag encoding    : 1=normal-phase 4 cycles, 0=inverted-phase 4 cycles, C=normal-phase collision bit")
+        if settings.data_rate_hz in BPSK_TAG_RESPONSE_CYCLES_PER_BIT:
+            print(
+                "  Tag encoding    : "
+                f"1=normal-phase {timing.subcarrier_cycles_per_bit} cycles, "
+                f"0=inverted-phase {timing.subcarrier_cycles_per_bit} cycles, "
+                "C=normal-phase collision bit"
+            )
             print("  Tag SOF         : preamble bits 1 then 0")
         else:
             print("  Tag encoding    : 1=H->L, 0=L->H, C=full-subcarrier collision bit")
@@ -1642,7 +1654,10 @@ def print_summary(
         print(f"  Bit time        : {timing.bit_time_us:.3f} us")
         print(f"  Half-bit time   : {timing.half_bit_time_us:.3f} us")
         print(f"  Subcarrier      : {timing.subcarrier_freq_hz:,.1f} Hz (fc/{timing.subcarrier_divisor})")
-        print(f"  Subcarrier/bit  : {timing.subcarrier_cycles_per_bit} cycles ({timing.subcarrier_cycles_per_half_bit} per half-bit)")
+        if settings.data_rate_hz in BPSK_TAG_RESPONSE_CYCLES_PER_BIT:
+            print(f"  Subcarrier/bit  : {timing.subcarrier_cycles_per_bit} cycles")
+        else:
+            print(f"  Subcarrier/bit  : {timing.subcarrier_cycles_per_bit} cycles ({timing.subcarrier_cycles_per_half_bit} per half-bit)")
         print(f"  Frame delay     : {settings.frame_delay_fc} / fc ({(settings.frame_delay_fc / timing.sample_rate_hz) * 1e6:.3f} us)")
         print(f"  Tail gap        : {settings.gap_us:.3f} us")
         print(f"  Pattern samples : {len(pattern)}")

@@ -51,6 +51,20 @@ class Re41W2WaveformTests(unittest.TestCase):
         self.assertAlmostEqual(timing.effective_data_rate_hz, 211_875.0)
         self.assertAlmostEqual(timing.bit_time_us, (64 / MODULE.CARRIER_FREQUENCY_HZ) * 1e6)
 
+    def test_resolve_tag_response_timing_uses_bpsk_cycles_for_424k_and_848k(self) -> None:
+        expected_values = {
+            424_000: (32, 2, 423_750.0),
+            848_000: (16, 1, 847_500.0),
+        }
+        for data_rate_hz, (samples_per_bit, cycles_per_bit, effective_rate_hz) in expected_values.items():
+            with self.subTest(data_rate_hz=data_rate_hz):
+                timing = MODULE.resolve_tag_response_timing(data_rate_hz)
+                self.assertEqual(timing.samples_per_bit, samples_per_bit)
+                self.assertEqual(timing.samples_per_subcarrier_cycle, 16)
+                self.assertEqual(timing.subcarrier_cycles_per_bit, cycles_per_bit)
+                self.assertAlmostEqual(timing.subcarrier_freq_hz, 847_500.0)
+                self.assertAlmostEqual(timing.effective_data_rate_hz, effective_rate_hz)
+
     def test_payload_bits_are_lsb_first_with_odd_parity_per_byte(self) -> None:
         payload_bits = MODULE.bits_with_odd_parity_lsb_first(bytes([0x04, 0x00]))
         self.assertEqual(
@@ -218,42 +232,48 @@ class Re41W2WaveformTests(unittest.TestCase):
         )
         self.assertEqual(sof_silence, [0] * timing.samples_per_half_bit)
 
-    def test_212_waveform_payload_1001_uses_four_cycle_phase_per_bit(self) -> None:
-        timing = MODULE.resolve_tag_response_timing(212_000)
-        waveform = MODULE.generate_tag_response_from_framed_bits(
-            MODULE.bits_from_binary_string("1001"),
-            212_000,
-            frame_delay_fc=0,
-            gap_us=0.0,
-        )
-        one_bit = MODULE.generate_square_subcarrier(
-            timing.samples_per_bit,
-            timing.samples_per_subcarrier_cycle,
-        )
-        zero_bit = MODULE.invert_waveform_levels(one_bit)
+    def test_bpsk_waveform_payload_1001_uses_phase_per_bit(self) -> None:
+        expected_cycles = {212_000: 4, 424_000: 2, 848_000: 1}
+        for data_rate_hz, cycles_per_bit in expected_cycles.items():
+            with self.subTest(data_rate_hz=data_rate_hz):
+                timing = MODULE.resolve_tag_response_timing(data_rate_hz)
+                waveform = MODULE.generate_tag_response_from_framed_bits(
+                    MODULE.bits_from_binary_string("1001"),
+                    data_rate_hz,
+                    frame_delay_fc=0,
+                    gap_us=0.0,
+                )
+                one_bit = MODULE.generate_square_subcarrier(
+                    timing.samples_per_bit,
+                    timing.samples_per_subcarrier_cycle,
+                )
+                zero_bit = MODULE.invert_waveform_levels(one_bit)
 
-        sof_end = 2 * timing.samples_per_bit
-        self.assertEqual(waveform[:sof_end], one_bit + zero_bit)
+                sof_end = 2 * timing.samples_per_bit
+                self.assertEqual(timing.subcarrier_cycles_per_bit, cycles_per_bit)
+                self.assertEqual(waveform[:sof_end], one_bit + zero_bit)
 
-        payload_start = sof_end
-        payload_end = payload_start + (4 * timing.samples_per_bit)
-        self.assertEqual(waveform[payload_start:payload_end], one_bit + zero_bit + zero_bit + one_bit)
-        self.assertEqual(len(one_bit), timing.samples_per_bit)
-        self.assertEqual(zero_bit, MODULE.invert_waveform_levels(one_bit))
+                payload_start = sof_end
+                payload_end = payload_start + (4 * timing.samples_per_bit)
+                self.assertEqual(waveform[payload_start:payload_end], one_bit + zero_bit + zero_bit + one_bit)
+                self.assertEqual(len(one_bit), timing.samples_per_bit)
+                self.assertEqual(zero_bit, MODULE.invert_waveform_levels(one_bit))
 
-    def test_212_default_w2_rate_builds_phase_per_bit_pattern(self) -> None:
-        settings = MODULE.SyncSettings(
-            mode=MODULE.MODE_TAG,
-            tag_response_binary="1001",
-            data_rate_hz=212_000,
-            frame_delay_fc=2189,
-        )
-        timing, pattern = MODULE.build_tag_pattern(settings, include_frame_delay=True)
-        expected_dft_samples = round((settings.frame_delay_fc / timing.sample_rate_hz) * settings.w2_sample_rate_hz)
+    def test_bpsk_default_w2_rate_builds_phase_per_bit_pattern(self) -> None:
+        for data_rate_hz, cycles_per_bit in ((212_000, 4), (424_000, 2), (848_000, 1)):
+            with self.subTest(data_rate_hz=data_rate_hz):
+                settings = MODULE.SyncSettings(
+                    mode=MODULE.MODE_TAG,
+                    tag_response_binary="1001",
+                    data_rate_hz=data_rate_hz,
+                    frame_delay_fc=2189,
+                )
+                timing, pattern = MODULE.build_tag_pattern(settings, include_frame_delay=True)
+                expected_dft_samples = round((settings.frame_delay_fc / timing.sample_rate_hz) * settings.w2_sample_rate_hz)
 
-        self.assertEqual(timing.subcarrier_cycles_per_bit, 4)
-        self.assertEqual(pattern[:expected_dft_samples], [0] * expected_dft_samples)
-        self.assertIn(1, pattern[expected_dft_samples:])
+                self.assertEqual(timing.subcarrier_cycles_per_bit, cycles_per_bit)
+                self.assertEqual(pattern[:expected_dft_samples], [0] * expected_dft_samples)
+                self.assertIn(1, pattern[expected_dft_samples:])
 
     def test_default_frame_delay_constant_is_positive(self) -> None:
         actual_dft_us = (MODULE.DEFAULT_FRAME_DELAY_FC / MODULE.CARRIER_FREQUENCY_HZ) * 1e6
