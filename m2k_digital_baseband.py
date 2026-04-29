@@ -325,6 +325,41 @@ def frame_delay_samples_from_fc(frame_delay_fc: int) -> int:
     return frame_delay_fc
 
 
+def levels_for_channel(samples: Sequence[int], channel: int) -> List[int]:
+    if channel < 0:
+        raise ValueError("channel must be >= 0.")
+    return [(sample >> channel) & 0x1 for sample in samples]
+
+
+def find_falling_edge_index(levels: Sequence[int], previous_level: int = 0) -> Tuple[int, int]:
+    last_level = 1 if previous_level else 0
+    for index, raw_level in enumerate(levels):
+        level = 1 if raw_level else 0
+        if last_level == 1 and level == 0:
+            return index, level
+        last_level = level
+    return -1, last_level
+
+
+def remaining_fdt_after_chunk_s(
+    frame_delay_fc: int,
+    input_sample_rate_hz: int,
+    chunk_sample_count: int,
+    edge_index: int,
+) -> float:
+    frame_delay_samples_from_fc(frame_delay_fc)
+    if input_sample_rate_hz <= 0:
+        raise ValueError("input_sample_rate_hz must be > 0.")
+    if chunk_sample_count <= 0:
+        raise ValueError("chunk_sample_count must be > 0.")
+    if edge_index < 0:
+        return frame_delay_fc / input_sample_rate_hz
+
+    elapsed_after_edge = max(0, chunk_sample_count - edge_index - 1)
+    remaining_samples = max(0, frame_delay_fc - elapsed_after_edge)
+    return remaining_samples / input_sample_rate_hz
+
+
 def manchester_gate_levels(bits: Sequence[int]) -> List[int]:
     gate_levels: List[int] = []
     for bit in bits:

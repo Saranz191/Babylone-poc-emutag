@@ -214,6 +214,7 @@ BPSK_TAG_RESPONSE_CYCLES_PER_BIT = {
     424_000: 2,
     848_000: 1,
 }
+BPSK_SOF_PREAMBLE_SUBCARRIER_CYCLES = 32
 
 
 def validate_positive_float(value: float, label: str) -> None:
@@ -608,20 +609,23 @@ def generate_bpsk_tag_response_from_framed_bits(
     output_sample_rate_hz: int,
 ) -> List[int]:
     use_nearest_timing = output_sample_rate_hz != timing.sample_rate_hz
-    preamble_bits = [1, 0]
 
     if use_nearest_timing:
-        target_half_bit_samples = (timing.samples_per_half_bit / timing.sample_rate_hz) * output_sample_rate_hz
         target_bit_samples = (timing.samples_per_bit / timing.sample_rate_hz) * output_sample_rate_hz
-        eof_half_sample_counts = allocate_nearest_sample_counts(2, target_half_bit_samples)
-        bit_sample_counts = allocate_nearest_sample_counts(len(preamble_bits) + len(framed_bits), target_bit_samples)
+        target_preamble_samples = (
+            (BPSK_SOF_PREAMBLE_SUBCARRIER_CYCLES * timing.samples_per_subcarrier_cycle) / timing.sample_rate_hz
+        ) * output_sample_rate_hz
+        preamble_samples = max(1, int(math.floor(target_preamble_samples + 0.5)))
+        bit_sample_counts = allocate_nearest_sample_counts(1 + len(framed_bits), target_bit_samples)
+        eof_samples = allocate_nearest_sample_counts(1, target_bit_samples)[0]
         frame_delay_samples = round((frame_delay_fc / timing.sample_rate_hz) * output_sample_rate_hz)
         gap_samples = gap_samples_from_us(gap_us, output_sample_rate_hz)
         exact_samples_per_cycle: int | None = None
         bit_cycles = timing.subcarrier_cycles_per_bit
     else:
-        eof_half_sample_counts = [timing.samples_per_half_bit] * 2
-        bit_sample_counts = [timing.samples_per_bit] * (len(preamble_bits) + len(framed_bits))
+        preamble_samples = BPSK_SOF_PREAMBLE_SUBCARRIER_CYCLES * timing.samples_per_subcarrier_cycle
+        bit_sample_counts = [timing.samples_per_bit] * (1 + len(framed_bits))
+        eof_samples = timing.samples_per_bit
         frame_delay_samples = frame_delay_samples_from_fc(frame_delay_fc)
         gap_samples = gap_samples_from_us(gap_us, timing.sample_rate_hz)
         exact_samples_per_cycle = timing.samples_per_subcarrier_cycle
@@ -637,15 +641,22 @@ def generate_bpsk_tag_response_from_framed_bits(
 
     waveform = [0] * frame_delay_samples
 
-    for bit in preamble_bits:
-        waveform.extend(
-            generate_bpsk_phase_bit(
-                bit,
-                next_bit_count(),
-                samples_per_cycle=exact_samples_per_cycle,
-                cycles_per_bit=bit_cycles,
-            )
+    waveform.extend(
+        generate_phase_subcarrier_burst(
+            preamble_samples,
+            samples_per_cycle=exact_samples_per_cycle,
+            cycles=BPSK_SOF_PREAMBLE_SUBCARRIER_CYCLES if exact_samples_per_cycle is None else None,
+            inverted=False,
         )
+    )
+    waveform.extend(
+        generate_bpsk_phase_bit(
+            0,
+            next_bit_count(),
+            samples_per_cycle=exact_samples_per_cycle,
+            cycles_per_bit=bit_cycles,
+        )
+    )
 
     for bit in framed_bits:
         waveform.extend(
@@ -657,8 +668,7 @@ def generate_bpsk_tag_response_from_framed_bits(
             )
         )
 
-    for eof_half_samples in eof_half_sample_counts:
-        waveform.extend([0] * eof_half_samples)
+    waveform.extend([0] * eof_samples)
     waveform.extend([0] * gap_samples)
     return waveform
 
@@ -884,14 +894,29 @@ def validate_w2_sample_rate(aout, settings: SyncSettings) -> None:
     if abs(actual_sample_rate_hz - settings.w2_sample_rate_hz) < 1.0:
         return
 
-    actual_bit_time_us = (128 / actual_sample_rate_hz) * 1e6
-    actual_half_bit_time_us = (64 / actual_sample_rate_hz) * 1e6
-    raise RuntimeError(
+    timing = resolve_tag_response_timing(settings.data_rate_hz)
+    actual_bit_time_us = (timing.samples_per_bit / actual_sample_rate_hz) * 1e6
+    details = [
         "W2 actual sample rate does not match the requested W2 rate. "
-        f"Requested {settings.w2_sample_rate_hz:.0f} Hz, got {actual_sample_rate_hz:.0f} Hz. "
-        f"At that rate a 128-sample bit becomes {actual_bit_time_us:.3f} us "
-        f"and a 64-sample half-bit becomes {actual_half_bit_time_us:.3f} us, "
-        "so ISO14443A 106 kbps timing cannot be met."
+        f"Requested {settings.w2_sample_rate_hz:.0f} Hz, got {actual_sample_rate_hz:.0f} Hz.",
+        f"At that rate a {timing.samples_per_bit}-sample bit for {settings.data_rate_hz} bps "
+        f"becomes {actual_bit_time_us:.3f} us, so the requested tag-response timing cannot be met.",
+    ]
+    if settings.data_rate_hz in BPSK_TAG_RESPONSE_CYCLES_PER_BIT:
+        samples_per_subcarrier = actual_sample_rate_hz / timing.subcarrier_freq_hz
+        if actual_sample_rate_hz < (2 * timing.subcarrier_freq_hz):
+            details.append(
+                f"High-speed Type A BPSK needs subcarrier fc/16 = {timing.subcarrier_freq_hz:.0f} Hz; "
+                f"actual W2 sample rate {actual_sample_rate_hz:.0f} Hz is below 2x that subcarrier."
+            )
+        else:
+            details.append(
+                f"High-speed Type A BPSK subcarrier fc/16 = {timing.subcarrier_freq_hz:.0f} Hz; "
+                f"actual W2 sample rate gives {samples_per_subcarrier:.3f} samples/subcarrier. "
+                "Request the actual supported W2 rate directly so the waveform is generated for that playback rate."
+            )
+    raise RuntimeError(
+        " ".join(details)
     )
 
 
@@ -1645,7 +1670,7 @@ def print_summary(
                 f"0=inverted-phase {timing.subcarrier_cycles_per_bit} cycles, "
                 "C=normal-phase collision bit"
             )
-            print("  Tag SOF         : preamble bits 1 then 0")
+            print("  Tag SOF         : 32-cycle preamble, then inverted sync bit for 1 etu")
         else:
             print("  Tag encoding    : 1=H->L, 0=L->H, C=full-subcarrier collision bit")
         print(f"  Tag bit stream  : {''.join(str(bit) for bit in framed_bits)}")

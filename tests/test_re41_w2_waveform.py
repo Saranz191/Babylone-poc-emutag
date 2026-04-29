@@ -243,17 +243,24 @@ class Re41W2WaveformTests(unittest.TestCase):
                     frame_delay_fc=0,
                     gap_us=0.0,
                 )
+                preamble = MODULE.generate_square_subcarrier(
+                    MODULE.BPSK_SOF_PREAMBLE_SUBCARRIER_CYCLES * timing.samples_per_subcarrier_cycle,
+                    timing.samples_per_subcarrier_cycle,
+                )
                 one_bit = MODULE.generate_square_subcarrier(
                     timing.samples_per_bit,
                     timing.samples_per_subcarrier_cycle,
                 )
                 zero_bit = MODULE.invert_waveform_levels(one_bit)
 
-                sof_end = 2 * timing.samples_per_bit
                 self.assertEqual(timing.subcarrier_cycles_per_bit, cycles_per_bit)
-                self.assertEqual(waveform[:sof_end], one_bit + zero_bit)
+                self.assertEqual(len(preamble), 512)
+                self.assertEqual(waveform[: len(preamble)], preamble)
+                sync_start = len(preamble)
+                sync_end = sync_start + timing.samples_per_bit
+                self.assertEqual(waveform[sync_start:sync_end], zero_bit)
 
-                payload_start = sof_end
+                payload_start = sync_end
                 payload_end = payload_start + (4 * timing.samples_per_bit)
                 self.assertEqual(waveform[payload_start:payload_end], one_bit + zero_bit + zero_bit + one_bit)
                 self.assertEqual(len(one_bit), timing.samples_per_bit)
