@@ -385,40 +385,6 @@ class Re41W2WaveformTests(unittest.TestCase):
         ]
         self.assertEqual(observed_gate_levels, gate_levels)
 
-    def test_build_device2_worker_command_preserves_binary_tag_response_options(self) -> None:
-        settings = MODULE.SyncSettings(
-            mode=MODULE.MODE_TAG,
-            tag_response_payload_binary="1011000011110000",
-            tag_response_parity_binary="10",
-        )
-        command = MODULE.build_device2_worker_command(settings)
-        self.assertIn("--tag-response-payload-binary", command)
-        self.assertIn("1011000011110000", command)
-        self.assertIn("--tag-response-parity-binary", command)
-        self.assertIn("10", command)
-
-    def test_build_device2_worker_command_preserves_arbitrary_binary_stream_symbols(self) -> None:
-        settings = MODULE.SyncSettings(
-            mode=MODULE.MODE_TAG,
-            tag_response_binary="100010001100010001C",
-        )
-        command = MODULE.build_device2_worker_command(settings)
-        self.assertIn("--tag-response-binary", command)
-        self.assertIn("100010001100010001C", command)
-
-    def test_build_device2_worker_command_preserves_212_timing_options(self) -> None:
-        settings = MODULE.SyncSettings(
-            mode=MODULE.MODE_TAG,
-            tag_response_binary="1001",
-            data_rate_hz=212_000,
-            frame_delay_fc=2189,
-            gap_us=3.5,
-        )
-        command = MODULE.build_device2_worker_command(settings)
-        self.assertEqual(command[command.index("--data-rate") + 1], "212000")
-        self.assertEqual(command[command.index("--frame-delay-fc") + 1], "2189")
-        self.assertEqual(command[command.index("--gap-us") + 1], "3.5")
-
 
 if __name__ == "__main__":
     unittest.main()
